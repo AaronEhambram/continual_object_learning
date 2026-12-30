@@ -1,0 +1,27 @@
+# RGB intrinsics from rgbd_calibration.txt for the 640x480 Xtion stream.
+image_width: 640
+image_height: 480
+camera_name: rgb_PS1080_PrimeSense
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [5.3456669047735738e+02, 0.0, 3.1750696262460931e+02,
+         0.0, 5.3630844893506890e+02, 2.4108708770768726e+02,
+         0.0, 0.0, 1.0]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [0.0, 0.0, 0.0, 0.0, 0.0]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1.0, 0.0, 0.0,
+         0.0, 1.0, 0.0,
+         0.0, 0.0, 1.0]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [5.3456669047735738e+02, 0.0, 3.1750696262460931e+02, 0.0,
+         0.0, 5.3630844893506890e+02, 2.4108708770768726e+02, 0.0,
+         0.0, 0.0, 1.0, 0.0]

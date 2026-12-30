@@ -1,0 +1,27 @@
+# IR intrinsics from rgbd_calibration.txt. OpenNI2 applies the depth pixel offset.
+image_width: 640
+image_height: 480
+camera_name: depth_PS1080_PrimeSense
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [5.7327555797107721e+02, 0.0, 3.1952129065936009e+02,
+         0.0, 5.7454169370258160e+02, 2.4172957657865348e+02,
+         0.0, 0.0, 1.0]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [0.0, 0.0, 0.0, 0.0, 0.0]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1.0, 0.0, 0.0,
+         0.0, 1.0, 0.0,
+         0.0, 0.0, 1.0]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [5.7327555797107721e+02, 0.0, 3.1952129065936009e+02, 0.0,
+         0.0, 5.7454169370258160e+02, 2.4172957657865348e+02, 0.0,
+         0.0, 0.0, 1.0, 0.0]
