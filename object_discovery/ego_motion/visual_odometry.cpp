@@ -284,6 +284,18 @@ namespace continual_object_learning
     }
   }
 
+  std::vector<VisualOdometry::CachedKeyframe> VisualOdometry::cached_keyframes() const
+  {
+    const auto recent_begin = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
+    std::vector<CachedKeyframe> cached;
+    cached.reserve(keyframes_.size());
+    for (std::size_t i = 0; i < keyframes_.size(); ++i)
+    {
+      cached.push_back({keyframes_[i].id, i >= recent_begin});
+    }
+    return cached;
+  }
+
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(
       const Features &features, std::optional<gtsam::Key> loop_key,
       std::optional<gtsam::Key> visual_reference)

@@ -32,6 +32,12 @@ namespace continual_object_learning
       bool relocalized = false;
     };
 
+    struct CachedKeyframe
+    {
+      gtsam::Key id;
+      bool recent;
+    };
+
     VisualOdometry(cv::Size size, const cv::Matx33d &intrinsics, const cv::Mat &distortion);
 
     Features extract(const cv::Mat &gray, const cv::Mat &depth,
@@ -40,6 +46,7 @@ namespace continual_object_learning
 
     bool can_add_keyframe(const Features &features) const;
     void add_keyframe(gtsam::Key id, Features features);
+    std::vector<CachedKeyframe> cached_keyframes() const;
     std::optional<PoseMatch> find_loop_closure(
         const Features &current, gtsam::Key next_id, std::optional<gtsam::Key> visual_reference);
 

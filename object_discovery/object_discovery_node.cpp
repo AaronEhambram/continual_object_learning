@@ -36,6 +36,8 @@ namespace continual_object_learning
       "~/keyframe_path", rclcpp::QoS(1).reliable().transient_local());
     keyframe_loops_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
       "~/keyframe_loops", rclcpp::QoS(1).reliable().transient_local());
+    visual_keyframes_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+      "~/visual_keyframes", rclcpp::QoS(1).reliable().transient_local());
     feature_image_publisher_ = create_publisher<Image>("~/feature_image", rclcpp::QoS(1).reliable());
     feature_image_timer_ = create_wall_timer(
       std::chrono::milliseconds(20), [this] { publish_feature_image(); });
@@ -121,6 +123,7 @@ namespace continual_object_learning
     {
       keyframe_path_publisher_->publish(*path);
       publish_keyframe_loops(*path);
+      publish_visual_keyframes(*path);
     }
   }
 
@@ -136,7 +139,7 @@ namespace continual_object_learning
     links.type = Marker::LINE_LIST;
     links.action = closures.empty() ? Marker::DELETE : Marker::ADD;
     links.pose.orientation.w = 1.0;
-    links.scale.x = 0.025;
+    links.scale.x = 0.0025;
     links.color.r = 1.0F;
     links.color.g = 0.5F;
     links.color.b = 0.1F;
@@ -146,7 +149,7 @@ namespace continual_object_learning
     Marker endpoints = links;
     endpoints.id = 1;
     endpoints.type = Marker::SPHERE_LIST;
-    endpoints.scale.x = endpoints.scale.y = endpoints.scale.z = 0.07;
+    endpoints.scale.x = endpoints.scale.y = endpoints.scale.z = 0.01;
 
     links.points.reserve(2 * closures.size());
     for (const auto &closure : closures)
@@ -160,6 +163,41 @@ namespace continual_object_learning
     markers.markers.push_back(std::move(links));
     markers.markers.push_back(std::move(endpoints));
     keyframe_loops_publisher_->publish(markers);
+  }
+
+  void ObjectDiscoveryNode::publish_visual_keyframes(const nav_msgs::msg::Path &path)
+  {
+    using visualization_msgs::msg::Marker;
+
+    Marker historical;
+    historical.header = path.header;
+    historical.ns = "cached_orb_keyframes";
+    historical.type = Marker::SPHERE_LIST;
+    historical.pose.orientation.w = 1.0;
+    historical.scale.x = historical.scale.y = historical.scale.z = 0.012;
+    historical.color.r = 0.25F;
+    historical.color.g = 0.65F;
+    historical.color.b = 1.0F;
+    historical.color.a = 1.0F;
+
+    Marker recent = historical;
+    recent.ns = "recent_orb_keyframes";
+    recent.scale.x = recent.scale.y = recent.scale.z = 0.017;
+    recent.color.g = 0.95F;
+    recent.color.b = 0.35F;
+
+    for (const auto &keyframe : estimator_.cached_visual_keyframes())
+    {
+      auto &marker = keyframe.recent ? recent : historical;
+      marker.points.push_back(path.poses[keyframe.id].pose.position);
+    }
+    historical.action = historical.points.empty() ? Marker::DELETE : Marker::ADD;
+    recent.action = recent.points.empty() ? Marker::DELETE : Marker::ADD;
+
+    visualization_msgs::msg::MarkerArray markers;
+    markers.markers.push_back(std::move(historical));
+    markers.markers.push_back(std::move(recent));
+    visual_keyframes_publisher_->publish(markers);
   }
 
 } // namespace continual_object_learning

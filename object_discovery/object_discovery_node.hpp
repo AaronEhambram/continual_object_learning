@@ -34,6 +34,7 @@ namespace continual_object_learning
     void publish_feature_image();
     void publish_keyframe_path();
     void publish_keyframe_loops(const nav_msgs::msg::Path &path);
+    void publish_visual_keyframes(const nav_msgs::msg::Path &path);
 
     EgoMotionEstimator estimator_;
     message_filters::Subscriber<Image> rgb_image_subscription_;
@@ -44,6 +45,7 @@ namespace continual_object_learning
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframe_path_publisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr keyframe_loops_publisher_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr visual_keyframes_publisher_;
     rclcpp::Publisher<Image>::SharedPtr feature_image_publisher_;
     Image::ConstSharedPtr last_published_feature_image_;
     rclcpp::TimerBase::SharedPtr feature_image_timer_;

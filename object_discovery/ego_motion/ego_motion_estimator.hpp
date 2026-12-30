@@ -56,6 +56,9 @@ namespace continual_object_learning
     // Both endpoints are indices into the optimized keyframe path.
     const std::vector<LoopClosure> &loop_closures() const;
 
+    // Cached visual keyframe IDs are indices into the optimized keyframe path.
+    std::vector<VisualOdometry::CachedKeyframe> cached_visual_keyframes() const;
+
   private:
     struct FeatureImageJob
     {
