@@ -3,7 +3,6 @@
 
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,9 +19,10 @@
 #include "gtsam/nonlinear/NonlinearFactorGraph.h"
 #include "nav_msgs/msg/path.hpp"
 #include "opencv2/core.hpp"
-#include "opencv2/features2d.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "depth_odometry.hpp"
+#include "visual_odometry.hpp"
 
 namespace continual_object_learning
 {
@@ -55,23 +55,14 @@ namespace continual_object_learning
       std::vector<int> inlier_indices;
     };
 
-    struct Features
+    struct DepthTrack
     {
-      cv::Mat descriptors;
-      std::vector<cv::Point2f> pixels;
-      std::vector<cv::Point3f> points;
-    };
-
-    struct Keyframe
-    {
-      gtsam::Key id;
-      Features features;
-    };
-
-    struct PoseMatch
-    {
-      gtsam::Pose3 reference_from_camera;
-      std::vector<int> inlier_indices;
+      gtsam::Key anchor;
+      gtsam::Pose3 anchor_from_camera;
+      gtsam::Matrix6 covariance;
+      double quality;
+      bool fully_constrained;
+      bool anchored_at_keyframe;
     };
 
     struct TrackingResult
@@ -86,33 +77,25 @@ namespace continual_object_learning
 
       const cv::Size size;
       const std::string frame_id;
-      const cv::Matx33d intrinsics;
-      const cv::Mat distortion;
-      const cv::Ptr<cv::ORB> orb;
-      const cv::Ptr<cv::ORB> supplemental_orb;
-      const cv::BFMatcher matcher{cv::NORM_HAMMING};
       const gtsam::SharedNoiseModel odometry_noise;
       const gtsam::SharedNoiseModel loop_noise;
+      VisualOdometry visual_odometry;
+      DepthOdometry depth_odometry;
+      std::optional<DepthTrack> depth_track;
       gtsam::ISAM2 graph;
-      std::deque<Keyframe> keyframes;
       // Graph keys are consecutive indices into this history, including evicted tracking keyframes.
       std::vector<builtin_interfaces::msg::Time> keyframe_stamps;
-      std::size_t revisit_cursor = 0;
       std::size_t frames_since_insertion = 0;
     };
 
-    std::vector<cv::KeyPoint> detect_distributed_keypoints(const cv::Mat &gray);
-    Features extract(const cv::Mat &gray, const cv::Mat &depth,
-                     std::vector<cv::KeyPoint> *overlay_keypoints);
     void render_feature_images();
-    std::optional<PoseMatch> match(
-        const Features &reference, const Features &current, int minimum_inliers) const;
-    gtsam::Pose3 pose(const Keyframe &keyframe) const;
     void add_keyframe(
-        Features features, const builtin_interfaces::msg::Time &stamp,
-        const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors);
-    const Keyframe *find_revisit(const Features &features, bool loop, PoseMatch &best);
-    std::optional<TrackingResult> track(Features current, const builtin_interfaces::msg::Time &stamp);
+        VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
+        const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features);
+    void advance_depth_track(const std::optional<DepthOdometry::Motion> &motion);
+    std::optional<TrackingResult> track(
+        VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,
+        std::optional<VisualOdometry::PoseMatch> visual, const std::optional<DepthOdometry::Motion> &motion);
 
     std::unique_ptr<State> state_;
     std::optional<builtin_interfaces::msg::Time> keyframe_path_update_stamp_;

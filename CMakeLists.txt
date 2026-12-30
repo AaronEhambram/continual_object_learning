@@ -17,6 +17,8 @@ find_package(Threads REQUIRED)
 add_executable(object_discovery_node
   object_discovery/object_discovery_node.cpp
   object_discovery/ego_motion/ego_motion_estimator.cpp
+  object_discovery/ego_motion/depth_odometry.cpp
+  object_discovery/ego_motion/visual_odometry.cpp
 )
 target_compile_features(object_discovery_node PRIVATE cxx_std_17)
 ament_target_dependencies(object_discovery_node

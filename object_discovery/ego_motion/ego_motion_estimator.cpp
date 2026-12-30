@@ -1,18 +1,18 @@
 #include "ego_motion_estimator.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
+#include <future>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#include <Eigen/Cholesky>
+
 #include "cv_bridge/cv_bridge.h"
 #include "gtsam/slam/BetweenFactor.h"
 #include "gtsam/slam/PriorFactor.h"
-#include "opencv2/calib3d.hpp"
 #include "opencv2/imgproc.hpp"
 #include "sensor_msgs/image_encodings.hpp"
 
@@ -20,31 +20,8 @@ namespace continual_object_learning
 {
   namespace
   {
-    constexpr int feature_limit = 650;
-    constexpr int feature_grid_columns = 8;
-    constexpr int feature_grid_rows = 6;
-    constexpr int feature_grid_cells = feature_grid_columns * feature_grid_rows;
-    constexpr std::size_t per_cell_target = (feature_limit + feature_grid_cells - 1) / feature_grid_cells;
-    constexpr std::size_t concentrated_cell_limit = 2 * per_cell_target;
-    constexpr std::size_t distributed_cell_limit = 4 * per_cell_target;
-    constexpr int supplemental_fast_threshold = 12;
-    constexpr int tracking_inliers = 22;
-    constexpr int revisit_inliers = 36;
-    constexpr int historical_candidates = 3;
-    constexpr std::size_t keyframe_cache_limit = 100;
-    constexpr gtsam::Key loop_keyframe_gap = 12;
-
-    float depth_in_meters(const cv::Mat &depth, const cv::Point2f &pixel)
-    {
-      const int x = cvRound(pixel.x);
-      const int y = cvRound(pixel.y);
-      if (x < 0 || y < 0 || x >= depth.cols || y >= depth.rows)
-      {
-        return 0.0F;
-      }
-      const float z = depth.type() == CV_16UC1 ? depth.at<std::uint16_t>(y, x) * 0.001F : depth.at<float>(y, x);
-      return std::isfinite(z) && z > 0.0F ? z : 0.0F;
-    }
+    constexpr double visual_rotation_sigma = 0.035;
+    constexpr double visual_translation_sigma = 0.04;
 
     geometry_msgs::msg::Pose to_message(const gtsam::Pose3 &pose)
     {
@@ -66,142 +43,27 @@ namespace continual_object_learning
       return gtsam::noiseModel::Diagonal::Sigmas(
           (gtsam::Vector6() << radians, radians, radians, meters, meters, meters).finished());
     }
+
+    gtsam::Matrix6 visual_odometry_covariance()
+    {
+      return (gtsam::Vector6() << visual_rotation_sigma * visual_rotation_sigma,
+              visual_rotation_sigma * visual_rotation_sigma, visual_rotation_sigma * visual_rotation_sigma,
+              visual_translation_sigma * visual_translation_sigma, visual_translation_sigma * visual_translation_sigma,
+              visual_translation_sigma * visual_translation_sigma)
+          .finished()
+          .asDiagonal();
+    }
   } // namespace
 
   EgoMotionEstimator::State::State(const sensor_msgs::msg::CameraInfo &info)
       : size(static_cast<int>(info.width), static_cast<int>(info.height)),
         frame_id(info.header.frame_id),
-        intrinsics(info.k.data()),
-        distortion(cv::Mat(info.d).clone()),
-        orb(cv::ORB::create(feature_limit)),
-        supplemental_orb(cv::ORB::create(feature_limit)),
-        odometry_noise(pose_noise(0.035, 0.04)),
+        odometry_noise(pose_noise(visual_rotation_sigma, visual_translation_sigma)),
         loop_noise(gtsam::noiseModel::Robust::Create(
-            gtsam::noiseModel::mEstimator::Huber::Create(1.345), pose_noise(0.05, 0.07)))
+            gtsam::noiseModel::mEstimator::Huber::Create(1.345), pose_noise(0.05, 0.07))),
+        visual_odometry(size, cv::Matx33d(info.k.data()), cv::Mat(info.d)),
+        depth_odometry(size, cv::Matx33d(info.k.data()), cv::Mat(info.d))
   {
-    supplemental_orb->setFastThreshold(supplemental_fast_threshold);
-  }
-
-  std::vector<cv::KeyPoint> EgoMotionEstimator::detect_distributed_keypoints(const cv::Mat &gray)
-  {
-    std::vector<cv::KeyPoint> candidates;
-    state_->orb->detect(gray, candidates);
-
-    const auto bucket_keypoints = [&gray](const std::vector<cv::KeyPoint> &keypoints, std::size_t offset)
-    {
-      std::array<std::vector<std::size_t>, feature_grid_cells> cells;
-      for (std::size_t i = 0; i < keypoints.size(); ++i)
-      {
-        const auto &keypoint = keypoints[i];
-        const auto column = std::clamp(
-            static_cast<int>(keypoint.pt.x * feature_grid_columns / gray.cols), 0, feature_grid_columns - 1);
-        const auto row = std::clamp(
-            static_cast<int>(keypoint.pt.y * feature_grid_rows / gray.rows), 0, feature_grid_rows - 1);
-        cells[row * feature_grid_columns + column].push_back(offset + i);
-      }
-      return cells;
-    };
-
-    auto cells = bucket_keypoints(candidates, 0);
-    cv::Mat1b sparse_cells(feature_grid_rows, feature_grid_columns);
-    std::transform(cells.begin(), cells.end(), sparse_cells.begin(), [](const auto &cell)
-                   { return cell.size() < per_cell_target / 2 ? 255 : 0; });
-    const bool needs_supplemental_detection = cv::countNonZero(sparse_cells) >= feature_grid_cells / 2;
-    const auto cell_limit = needs_supplemental_detection ? concentrated_cell_limit : distributed_cell_limit;
-    if (!needs_supplemental_detection && candidates.size() <= feature_limit &&
-        std::all_of(cells.begin(), cells.end(), [cell_limit](const auto &cell)
-                    { return cell.size() <= cell_limit; }))
-    {
-      return candidates;
-    }
-    if (needs_supplemental_detection)
-    {
-      // Give weaker regions a detection pass without competition from strong cells.
-      cv::Mat1b mask;
-      cv::resize(sparse_cells, mask, gray.size(), 0, 0, cv::INTER_NEAREST);
-      std::vector<cv::KeyPoint> supplemental;
-      state_->supplemental_orb->detect(gray, supplemental, mask);
-      auto supplemental_cells = bucket_keypoints(supplemental, candidates.size());
-      candidates.insert(candidates.end(), supplemental.begin(), supplemental.end());
-      for (std::size_t i = 0; i < cells.size(); ++i)
-      {
-        if (supplemental_cells[i].size() > cells[i].size())
-        {
-          cells[i] = std::move(supplemental_cells[i]);
-        }
-      }
-    }
-
-    for (auto &cell : cells)
-    {
-      const auto count = std::min(cell.size(), cell_limit);
-      std::partial_sort(cell.begin(), cell.begin() + count, cell.end(),
-                        [&candidates](std::size_t left, std::size_t right)
-                        { return candidates[left].response > candidates[right].response; });
-      cell.resize(count);
-    }
-
-    // Take one candidate from each occupied cell before allocating another to any cell.
-    std::vector<std::size_t> selected_indices;
-    selected_indices.reserve(feature_limit);
-    for (std::size_t rank = 0; rank < cell_limit && selected_indices.size() < feature_limit; ++rank)
-    {
-      for (const auto &cell : cells)
-      {
-        if (rank < cell.size())
-        {
-          selected_indices.push_back(cell[rank]);
-          if (selected_indices.size() == feature_limit)
-          {
-            break;
-          }
-        }
-      }
-    }
-    // Keep detector order for the selected points so descriptor and match ordering is stable.
-    std::sort(selected_indices.begin(), selected_indices.end());
-    std::vector<cv::KeyPoint> selected;
-    selected.reserve(selected_indices.size());
-    for (const auto index : selected_indices)
-    {
-      selected.push_back(candidates[index]);
-    }
-    return selected;
-  }
-
-  EgoMotionEstimator::Features EgoMotionEstimator::extract(
-      const cv::Mat &gray, const cv::Mat &depth, std::vector<cv::KeyPoint> *overlay_keypoints)
-  {
-    Features features;
-    auto keypoints = detect_distributed_keypoints(gray);
-    if (!keypoints.empty())
-    {
-      state_->orb->compute(gray, keypoints, features.descriptors);
-    }
-    if (keypoints.empty())
-    {
-      return features;
-    }
-
-    std::vector<cv::Point2f> raw_pixels;
-    cv::KeyPoint::convert(keypoints, raw_pixels);
-    // Correct only the feature coordinates, and sample depth at the original pixels.
-    const auto &intrinsics = state_->intrinsics;
-    cv::undistortPoints(raw_pixels, features.pixels, intrinsics, state_->distortion, cv::noArray(), intrinsics);
-    features.points.reserve(raw_pixels.size());
-    for (std::size_t i = 0; i < raw_pixels.size(); ++i)
-    {
-      const float z = depth_in_meters(depth, raw_pixels[i]);
-      const auto &pixel = features.pixels[i];
-      features.points.emplace_back(
-          static_cast<float>((pixel.x - intrinsics(0, 2)) * z / intrinsics(0, 0)),
-          static_cast<float>((pixel.y - intrinsics(1, 2)) * z / intrinsics(1, 1)), z);
-    }
-    if (overlay_keypoints)
-    {
-      *overlay_keypoints = std::move(keypoints);
-    }
-    return features;
   }
 
   void EgoMotionEstimator::render_feature_images()
@@ -250,119 +112,20 @@ namespace continual_object_learning
     return feature_image_;
   }
 
-  std::optional<EgoMotionEstimator::PoseMatch> EgoMotionEstimator::match(
-      const Features &reference, const Features &current, int minimum_inliers) const
-  {
-    if (reference.descriptors.rows < minimum_inliers || current.descriptors.rows < minimum_inliers)
-    {
-      return std::nullopt;
-    }
-
-    std::vector<std::vector<cv::DMatch>> neighbors;
-    state_->matcher.knnMatch(reference.descriptors, current.descriptors, neighbors, 2);
-    std::vector<cv::DMatch> matches;
-    for (const auto &pair : neighbors)
-    {
-      if (pair.size() == 2 && reference.points[pair[0].queryIdx].z > 0.0F &&
-          pair[0].distance < 0.75F * pair[1].distance)
-      {
-        matches.push_back(pair[0]);
-      }
-    }
-    std::sort(matches.begin(), matches.end());
-
-    std::vector<bool> used(current.pixels.size());
-    std::vector<cv::Point3f> points;
-    std::vector<cv::Point2f> pixels;
-    std::vector<float> depths;
-    std::vector<int> current_indices;
-    for (const auto &match : matches)
-    {
-      if (!used[match.trainIdx])
-      {
-        used[match.trainIdx] = true;
-        points.push_back(reference.points[match.queryIdx]);
-        pixels.push_back(current.pixels[match.trainIdx]);
-        depths.push_back(current.points[match.trainIdx].z);
-        current_indices.push_back(match.trainIdx);
-      }
-    }
-    if (points.size() < static_cast<std::size_t>(minimum_inliers))
-    {
-      return std::nullopt;
-    }
-
-    cv::Vec3d rotation, translation;
-    std::vector<int> inliers;
-    if (!cv::solvePnPRansac(points, pixels, state_->intrinsics, cv::noArray(), rotation, translation,
-                            false, 100, 2.5F, 0.99, inliers, cv::SOLVEPNP_EPNP))
-    {
-      return std::nullopt;
-    }
-
-    cv::Matx33d current_from_reference;
-    cv::Rodrigues(rotation, current_from_reference);
-    std::vector<cv::Point3f> accepted_points;
-    std::vector<cv::Point2f> accepted_pixels;
-    std::vector<int> accepted_indices;
-    accepted_indices.reserve(inliers.size());
-    for (const int index : inliers)
-    {
-      const auto &point = points[index];
-      const cv::Vec3d reference_point(point.x, point.y, point.z);
-      const double z = (current_from_reference * reference_point + translation)[2];
-      const float measured = depths[index];
-      // With valid depth in both frames, reject correspondences that disagree in 3D.
-      if (z > 0.0 && (measured <= 0.0F || std::abs(z - measured) <= 0.04 + 0.025 * z))
-      {
-        accepted_points.push_back(points[index]);
-        accepted_pixels.push_back(pixels[index]);
-        accepted_indices.push_back(current_indices[index]);
-      }
-    }
-
-    const auto count = static_cast<int>(accepted_points.size());
-    if (count < minimum_inliers || accepted_points.size() * 3 < points.size())
-    {
-      return std::nullopt;
-    }
-    const cv::Rect coverage = cv::boundingRect(accepted_pixels);
-    if (coverage.width < state_->size.width / 4 || coverage.height < state_->size.height / 4)
-    {
-      return std::nullopt;
-    }
-
-    cv::solvePnPRefineLM(accepted_points, accepted_pixels, state_->intrinsics, cv::noArray(), rotation, translation);
-    if (!cv::checkRange(cv::Mat(rotation)) || !cv::checkRange(cv::Mat(translation)))
-    {
-      return std::nullopt;
-    }
-    const gtsam::Vector3 rotation_vector(rotation[0], rotation[1], rotation[2]);
-    const gtsam::Point3 position(translation[0], translation[1], translation[2]);
-    return PoseMatch{gtsam::Pose3(gtsam::Rot3::Expmap(rotation_vector), position).inverse(),
-                     std::move(accepted_indices)};
-  }
-
-  gtsam::Pose3 EgoMotionEstimator::pose(const Keyframe &keyframe) const
-  {
-    return state_->graph.calculateEstimate<gtsam::Pose3>(keyframe.id);
-  }
-
   void EgoMotionEstimator::add_keyframe(
-      Features features, const builtin_interfaces::msg::Time &stamp,
-      const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors)
+      VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
+      const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features)
   {
     const gtsam::Key id = state_->keyframe_stamps.size();
     gtsam::Values values;
     values.insert(id, initial);
     state_->graph.update(factors, values);
     state_->keyframe_stamps.push_back(stamp);
-    state_->keyframes.push_back({id, std::move(features)});
-    if (state_->keyframes.size() > keyframe_cache_limit)
+    if (store_visual_features)
     {
-      // Keep the first view available for relocalization at the start of the sequence.
-      state_->keyframes.erase(state_->keyframes.begin() + 1);
+      state_->visual_odometry.add_keyframe(id, std::move(features));
     }
+    state_->depth_track = DepthTrack{id, gtsam::Pose3(), gtsam::Matrix6::Zero(), 1.0, true, true};
     state_->frames_since_insertion = 0;
     keyframe_path_update_stamp_ = stamp;
   }
@@ -393,95 +156,142 @@ namespace continual_object_learning
     return path;
   }
 
-  const EgoMotionEstimator::Keyframe *EgoMotionEstimator::find_revisit(
-      const Features &features, bool loop, PoseMatch &best)
+  void EgoMotionEstimator::advance_depth_track(const std::optional<DepthOdometry::Motion> &motion)
   {
-    const std::size_t candidate_count = state_->keyframes.size() - 1;
-    const std::size_t attempts = std::min(candidate_count, static_cast<std::size_t>(historical_candidates));
-    const Keyframe *selected = nullptr;
-    for (std::size_t i = 0; i < attempts; ++i)
+    if (!motion || !state_->depth_track)
     {
-      const Keyframe &candidate = state_->keyframes[state_->revisit_cursor++ % candidate_count];
-      if (loop && state_->keyframe_stamps.size() - candidate.id < loop_keyframe_gap)
-      {
-        continue;
-      }
-      auto result = match(candidate.features, features, revisit_inliers);
-      if (result && result->inlier_indices.size() > best.inlier_indices.size())
-      {
-        best = std::move(*result);
-        selected = &candidate;
-      }
+      state_->depth_track.reset();
+      return;
     }
-    return selected;
+    auto &depth = *state_->depth_track;
+    // Compose right-perturbation uncertainties in the current camera frame.
+    const auto adjoint = motion->previous_from_camera.inverse().AdjointMap();
+    depth.covariance = (adjoint * depth.covariance * adjoint.transpose() + motion->covariance).eval();
+    depth.anchor_from_camera = depth.anchor_from_camera.compose(motion->previous_from_camera);
+    depth.quality = std::min(depth.quality, motion->quality);
+    depth.fully_constrained = depth.fully_constrained && motion->fully_constrained;
   }
 
   std::optional<EgoMotionEstimator::TrackingResult> EgoMotionEstimator::track(
-      Features current, const builtin_interfaces::msg::Time &stamp)
+      VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,
+      std::optional<VisualOdometry::PoseMatch> visual, const std::optional<DepthOdometry::Motion> &motion)
   {
     const gtsam::Key next_id = state_->keyframe_stamps.size();
-    const auto valid_depths = std::count_if(
-        current.points.begin(), current.points.end(), [](const auto &point)
-        { return point.z > 0.0F; });
+    const bool usable_visual_keyframe = state_->visual_odometry.can_add_keyframe(current);
 
-    // Very first key-frame
-    if (state_->keyframes.empty())
+    if (next_id == 0)
     {
-      if (valid_depths < revisit_inliers)
+      if (!usable_visual_keyframe)
       {
         return std::nullopt;
       }
       gtsam::NonlinearFactorGraph factors;
       factors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
           next_id, gtsam::Pose3(), pose_noise(1e-4, 1e-4));
-      add_keyframe(std::move(current), stamp, gtsam::Pose3(), factors);
+      add_keyframe(std::move(current), stamp, gtsam::Pose3(), factors, true);
       return TrackingResult{gtsam::Pose3(), {}};
     }
 
     ++state_->frames_since_insertion;
-    const Keyframe &latest = state_->keyframes.back();
-    auto tracking = match(latest.features, current, tracking_inliers);
+    advance_depth_track(motion);
 
-    // tracking failed, try to relocalize against the last few keyframes
-    if (!tracking)
+    gtsam::Pose3 current_pose;
+    gtsam::Matrix6 depth_covariance;
+    if (visual)
     {
-      PoseMatch revisit{};
-      const Keyframe *reference = find_revisit(current, false, revisit);
-      if (!reference)
+      current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(visual->reference_id)
+                         .compose(visual->reference_from_camera);
+    }
+    if (state_->depth_track)
+    {
+      const auto &depth = *state_->depth_track;
+      const auto depth_pose = state_->graph.calculateEstimate<gtsam::Pose3>(depth.anchor)
+                                  .compose(depth.anchor_from_camera);
+      const double visual_quality = visual ? visual->quality : 0.0;
+      // A chain seeded by an ORB pose partly reuses its measurement.
+      const double weight = depth.quality * (1.0 - 0.75 * visual_quality) *
+                            (depth.anchored_at_keyframe ? 1.0 : 0.5);
+      depth_covariance = depth.covariance / weight;
+      if (visual)
+      {
+        const auto difference = gtsam::Pose3::Logmap(current_pose.between(depth_pose));
+        const auto visual_covariance = visual_odometry_covariance();
+        const gtsam::Matrix6 combined = depth_covariance + visual_covariance;
+        const gtsam::Vector6 innovation = combined.ldlt().solve(difference);
+        if (difference.dot(innovation) < 16.8 && difference.tail<3>().norm() < 0.25)
+        {
+          current_pose = current_pose.compose(gtsam::Pose3::Expmap(visual_covariance * innovation));
+        }
+        else if (!visual->relocalized && visual_quality < 0.35 && depth.quality > 0.55 &&
+                 depth.fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
+        {
+          visual.reset();
+          current_pose = depth_pose;
+        }
+        else
+        {
+          // A visually verified pose can re-anchor ICP after drift or foreground motion.
+          state_->depth_track.reset();
+        }
+      }
+      else if (depth.fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
+      {
+        current_pose = depth_pose;
+      }
+      else
       {
         return std::nullopt;
       }
-      const auto recovered = pose(*reference).compose(revisit.reference_from_camera);
-      if (valid_depths >= revisit_inliers)
-      {
-        gtsam::NonlinearFactorGraph factors;
-        factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-            reference->id, next_id, revisit.reference_from_camera, state_->odometry_noise);
-        add_keyframe(std::move(current), stamp, recovered, factors);
-      }
-      return TrackingResult{recovered, std::move(revisit.inlier_indices)};
+    }
+    else if (!visual)
+    {
+      return std::nullopt;
     }
 
-    const auto relative = tracking->reference_from_camera;
-    const auto current_pose = pose(latest).compose(relative);
+    const auto latest_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id - 1);
+    const auto relative = latest_pose.between(current_pose);
     const bool moved = relative.translation().norm() > 0.10 ||
                        gtsam::Rot3::Logmap(relative.rotation()).norm() > 0.12;
-    if (state_->frames_since_insertion < 5 || !moved || valid_depths < revisit_inliers)
+    const bool visual_revisit = visual && visual->relocalized && usable_visual_keyframe;
+    const bool resume_visual = !visual && usable_visual_keyframe;
+    const bool insert = visual_revisit ||
+                        (state_->frames_since_insertion >= 5 &&
+                         (resume_visual || (moved && (usable_visual_keyframe || state_->depth_track))));
+    if (insert)
     {
-      return TrackingResult{current_pose, std::move(tracking->inlier_indices)};
+      gtsam::NonlinearFactorGraph factors;
+      if (visual)
+      {
+        factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+            visual->reference_id, next_id, visual->reference_from_camera, state_->odometry_noise);
+      }
+      if (state_->depth_track)
+      {
+        const auto &depth = *state_->depth_track;
+        const auto noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+            gtsam::noiseModel::Gaussian::Covariance(depth_covariance));
+        factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+            depth.anchor, next_id, depth.anchor_from_camera, noise);
+      }
+      if (usable_visual_keyframe && !visual_revisit)
+      {
+        const auto reference = visual ? std::optional{visual->reference_id} : std::nullopt;
+        if (const auto loop = state_->visual_odometry.find_loop_closure(current, next_id, reference))
+        {
+          factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+              loop->reference_id, next_id, loop->reference_from_camera, state_->loop_noise);
+        }
+      }
+      add_keyframe(std::move(current), stamp, current_pose, factors, usable_visual_keyframe);
+      current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id);
     }
-
-    gtsam::NonlinearFactorGraph factors;
-    factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-        latest.id, next_id, relative, state_->odometry_noise);
-    PoseMatch loop{};
-    if (const Keyframe *past = find_revisit(current, true, loop))
+    else if (visual && (!state_->depth_track || !state_->depth_track->fully_constrained))
     {
-      factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-          past->id, next_id, loop.reference_from_camera, state_->loop_noise);
+      state_->depth_track = DepthTrack{visual->reference_id, visual->reference_from_camera,
+                                       visual_odometry_covariance(), 1.0, true, false};
     }
-    add_keyframe(std::move(current), stamp, current_pose, factors);
-    return TrackingResult{pose(state_->keyframes.back()), std::move(tracking->inlier_indices)};
+    return TrackingResult{current_pose, visual ? std::move(visual->inlier_indices) : std::vector<int>{}};
   }
 
   EgoMotionEstimator::EgoMotionEstimator()
@@ -539,27 +349,31 @@ namespace continual_object_learning
     }
 
     FeatureImageJob job;
-    std::optional<TrackingResult> tracking;
-    try
+    VisualOdometry::Features features;
+    std::future<std::optional<DepthOdometry::Motion>> depth_result;
+    std::optional<VisualOdometry::PoseMatch> visual;
+
+    const auto depth = cv_bridge::toCvShare(depth_image, {}, {});
+    // run depth odometry
+    depth_result = std::async(std::launch::async, &DepthOdometry::estimate,
+                              &state_->depth_odometry, depth->image, rgb_image.header.stamp);
+    const auto rgb = cv_bridge::toCvShare(rgb_image, {}, encodings::MONO8);
+    // run visual odometry
+    features = state_->visual_odometry.extract(rgb->image, depth->image, render_features ? &job.keypoints : nullptr);
+    if (render_features)
     {
-      const auto rgb = cv_bridge::toCvShare(rgb_image, {}, encodings::MONO8);
-      const auto depth = cv_bridge::toCvShare(depth_image, {});
-      auto features = extract(rgb->image, depth->image, render_features ? &job.keypoints : nullptr);
-      if (render_features)
-      {
-        job.image = rgb_image;
-      }
-      tracking = track(std::move(features), rgb_image.header.stamp);
+      job.image = rgb_image;
     }
-    catch (const cv_bridge::Exception &)
+    visual = state_->visual_odometry.estimate(features);
+
+    if (!depth_result.valid())
     {
       return std::nullopt;
     }
-    catch (const cv::Exception &)
-    {
-      // The extracted features are still available if tracking fails inside OpenCV.
-    }
+    const auto motion = depth_result.get();
+    auto tracking = track(std::move(features), rgb_image.header.stamp, std::move(visual), motion);
 
+    // feature image
     if (!job.image.data.empty())
     {
       if (tracking)
@@ -573,6 +387,7 @@ namespace continual_object_learning
       }
       feature_image_ready_.notify_one();
     }
+
     return tracking ? std::optional{to_message(tracking->map_from_camera)} : std::nullopt;
   }
 
