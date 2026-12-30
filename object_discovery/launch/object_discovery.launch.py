@@ -9,7 +9,12 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    xtion_launch = Path(__file__).with_name('xtion.launch.py')
+    launch_dir = Path(__file__).resolve().parent
+    xtion_launch = launch_dir / 'xtion.launch.py'
+    if not xtion_launch.is_file():
+        # In the source tree, the camera launch lives under sensor/launch.
+        xtion_launch = launch_dir.parent / 'sensor' / 'launch' / 'xtion.launch.py'
+
     return LaunchDescription([
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(xtion_launch)),
