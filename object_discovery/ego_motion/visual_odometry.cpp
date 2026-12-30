@@ -288,14 +288,24 @@ namespace continual_object_learning
       const Features &features, std::optional<gtsam::Key> loop_key,
       std::optional<gtsam::Key> visual_reference)
   {
+    if (loop_key && *loop_key < loop_keyframe_gap)
+    {
+      return std::nullopt;
+    }
     const std::size_t excluded_recent = loop_key ? 1 : recent_keyframe_limit;
-    const std::size_t candidate_count = keyframes_.size() - std::min(keyframes_.size(), excluded_recent);
+    auto candidate_end = keyframes_.end() - std::min(keyframes_.size(), excluded_recent);
+    if (loop_key)
+    {
+      candidate_end = std::upper_bound(keyframes_.begin(), candidate_end, *loop_key - loop_keyframe_gap,
+                                       [](gtsam::Key id, const Keyframe &keyframe) { return id < keyframe.id; });
+    }
+    const auto candidate_count = static_cast<std::size_t>(candidate_end - keyframes_.begin());
     const std::size_t attempts = std::min(candidate_count, static_cast<std::size_t>(historical_candidates));
     std::optional<PoseMatch> best;
     for (std::size_t i = 0; i < attempts; ++i)
     {
       const auto &candidate = keyframes_[revisit_cursor_++ % candidate_count];
-      if (visual_reference == candidate.id || (loop_key && *loop_key - candidate.id < loop_keyframe_gap))
+      if (visual_reference == candidate.id)
       {
         continue;
       }

@@ -156,6 +156,12 @@ namespace continual_object_learning
     return path;
   }
 
+  const std::vector<EgoMotionEstimator::LoopClosure> &EgoMotionEstimator::loop_closures() const
+  {
+    static const std::vector<LoopClosure> empty;
+    return state_ ? state_->loop_closures : empty;
+  }
+
   void EgoMotionEstimator::advance_depth_track(const std::optional<DepthOdometry::Motion> &motion)
   {
     if (!motion || !state_->depth_track)
@@ -274,6 +280,7 @@ namespace continual_object_learning
         factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
             depth.anchor, next_id, depth.anchor_from_camera, noise);
       }
+      std::optional<gtsam::Key> loop_reference;
       if (usable_visual_keyframe && !visual_revisit)
       {
         const auto reference = visual ? std::optional{visual->reference_id} : std::nullopt;
@@ -281,9 +288,14 @@ namespace continual_object_learning
         {
           factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
               loop->reference_id, next_id, loop->reference_from_camera, state_->loop_noise);
+          loop_reference = loop->reference_id;
         }
       }
       add_keyframe(std::move(current), stamp, current_pose, factors, usable_visual_keyframe);
+      if (loop_reference)
+      {
+        state_->loop_closures.push_back({*loop_reference, next_id});
+      }
       current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id);
     }
     else if (visual && (!state_->depth_track || !state_->depth_track->fully_constrained))

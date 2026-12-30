@@ -30,6 +30,12 @@ namespace continual_object_learning
   class EgoMotionEstimator
   {
   public:
+    struct LoopClosure
+    {
+      gtsam::Key reference_id;
+      gtsam::Key keyframe_id;
+    };
+
     EgoMotionEstimator();
     ~EgoMotionEstimator();
 
@@ -46,6 +52,9 @@ namespace continual_object_learning
 
     // Returns the optimized keyframe path after a graph update or reset.
     std::optional<nav_msgs::msg::Path> take_keyframe_path_update();
+
+    // Both endpoints are indices into the optimized keyframe path.
+    const std::vector<LoopClosure> &loop_closures() const;
 
   private:
     struct FeatureImageJob
@@ -85,6 +94,7 @@ namespace continual_object_learning
       gtsam::ISAM2 graph;
       // Graph keys are consecutive indices into this history, including evicted tracking keyframes.
       std::vector<builtin_interfaces::msg::Time> keyframe_stamps;
+      std::vector<LoopClosure> loop_closures;
       std::size_t frames_since_insertion = 0;
     };
 

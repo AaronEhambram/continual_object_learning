@@ -13,6 +13,7 @@
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "tf2_ros/transform_broadcaster.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 
 namespace continual_object_learning
 {
@@ -32,6 +33,7 @@ namespace continual_object_learning
     void on_rgbd_frame(const Image::ConstSharedPtr &rgb, const Image::ConstSharedPtr &depth);
     void publish_feature_image();
     void publish_keyframe_path();
+    void publish_keyframe_loops(const nav_msgs::msg::Path &path);
 
     EgoMotionEstimator estimator_;
     message_filters::Subscriber<Image> rgb_image_subscription_;
@@ -41,6 +43,7 @@ namespace continual_object_learning
     rclcpp::Subscription<CameraInfo>::SharedPtr rgb_camera_info_subscription_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframe_path_publisher_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr keyframe_loops_publisher_;
     rclcpp::Publisher<Image>::SharedPtr feature_image_publisher_;
     Image::ConstSharedPtr last_published_feature_image_;
     rclcpp::TimerBase::SharedPtr feature_image_timer_;

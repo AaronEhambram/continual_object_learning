@@ -13,6 +13,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(Threads REQUIRED)
+find_package(visualization_msgs REQUIRED)
 
 add_executable(object_discovery_node
   object_discovery/object_discovery_node.cpp
@@ -23,6 +24,7 @@ add_executable(object_discovery_node
 target_compile_features(object_discovery_node PRIVATE cxx_std_17)
 ament_target_dependencies(object_discovery_node
   builtin_interfaces cv_bridge geometry_msgs message_filters nav_msgs rclcpp sensor_msgs tf2_ros
+  visualization_msgs
 )
 target_link_libraries(object_discovery_node gtsam ${OpenCV_LIBS} Threads::Threads)
 
