@@ -1,6 +1,7 @@
 #include "ego_motion_estimator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,13 @@ namespace continual_object_learning
   namespace
   {
     constexpr int feature_limit = 650;
+    constexpr int feature_grid_columns = 8;
+    constexpr int feature_grid_rows = 6;
+    constexpr int feature_grid_cells = feature_grid_columns * feature_grid_rows;
+    constexpr std::size_t per_cell_target = (feature_limit + feature_grid_cells - 1) / feature_grid_cells;
+    constexpr std::size_t concentrated_cell_limit = 2 * per_cell_target;
+    constexpr std::size_t distributed_cell_limit = 4 * per_cell_target;
+    constexpr int supplemental_fast_threshold = 12;
     constexpr int tracking_inliers = 22;
     constexpr int revisit_inliers = 36;
     constexpr int historical_candidates = 3;
@@ -66,27 +74,109 @@ namespace continual_object_learning
         intrinsics(info.k.data()),
         distortion(cv::Mat(info.d).clone()),
         orb(cv::ORB::create(feature_limit)),
+        supplemental_orb(cv::ORB::create(feature_limit)),
         odometry_noise(pose_noise(0.035, 0.04)),
         loop_noise(gtsam::noiseModel::Robust::Create(
             gtsam::noiseModel::mEstimator::Huber::Create(1.345), pose_noise(0.05, 0.07)))
   {
+    supplemental_orb->setFastThreshold(supplemental_fast_threshold);
+  }
+
+  std::vector<cv::KeyPoint> EgoMotionEstimator::detect_distributed_keypoints(const cv::Mat &gray)
+  {
+    std::vector<cv::KeyPoint> candidates;
+    state_->orb->detect(gray, candidates);
+
+    const auto bucket_keypoints = [&gray](const std::vector<cv::KeyPoint> &keypoints, std::size_t offset)
+    {
+      std::array<std::vector<std::size_t>, feature_grid_cells> cells;
+      for (std::size_t i = 0; i < keypoints.size(); ++i)
+      {
+        const auto &keypoint = keypoints[i];
+        const auto column = std::clamp(
+            static_cast<int>(keypoint.pt.x * feature_grid_columns / gray.cols), 0, feature_grid_columns - 1);
+        const auto row = std::clamp(
+            static_cast<int>(keypoint.pt.y * feature_grid_rows / gray.rows), 0, feature_grid_rows - 1);
+        cells[row * feature_grid_columns + column].push_back(offset + i);
+      }
+      return cells;
+    };
+
+    auto cells = bucket_keypoints(candidates, 0);
+    cv::Mat1b sparse_cells(feature_grid_rows, feature_grid_columns);
+    std::transform(cells.begin(), cells.end(), sparse_cells.begin(), [](const auto &cell)
+                   { return cell.size() < per_cell_target / 2 ? 255 : 0; });
+    const bool needs_supplemental_detection = cv::countNonZero(sparse_cells) >= feature_grid_cells / 2;
+    const auto cell_limit = needs_supplemental_detection ? concentrated_cell_limit : distributed_cell_limit;
+    if (!needs_supplemental_detection && candidates.size() <= feature_limit &&
+        std::all_of(cells.begin(), cells.end(), [cell_limit](const auto &cell)
+                    { return cell.size() <= cell_limit; }))
+    {
+      return candidates;
+    }
+    if (needs_supplemental_detection)
+    {
+      // Give weaker regions a detection pass without competition from strong cells.
+      cv::Mat1b mask;
+      cv::resize(sparse_cells, mask, gray.size(), 0, 0, cv::INTER_NEAREST);
+      std::vector<cv::KeyPoint> supplemental;
+      state_->supplemental_orb->detect(gray, supplemental, mask);
+      auto supplemental_cells = bucket_keypoints(supplemental, candidates.size());
+      candidates.insert(candidates.end(), supplemental.begin(), supplemental.end());
+      for (std::size_t i = 0; i < cells.size(); ++i)
+      {
+        if (supplemental_cells[i].size() > cells[i].size())
+        {
+          cells[i] = std::move(supplemental_cells[i]);
+        }
+      }
+    }
+
+    for (auto &cell : cells)
+    {
+      const auto count = std::min(cell.size(), cell_limit);
+      std::partial_sort(cell.begin(), cell.begin() + count, cell.end(),
+                        [&candidates](std::size_t left, std::size_t right)
+                        { return candidates[left].response > candidates[right].response; });
+      cell.resize(count);
+    }
+
+    // Take one candidate from each occupied cell before allocating another to any cell.
+    std::vector<std::size_t> selected_indices;
+    selected_indices.reserve(feature_limit);
+    for (std::size_t rank = 0; rank < cell_limit && selected_indices.size() < feature_limit; ++rank)
+    {
+      for (const auto &cell : cells)
+      {
+        if (rank < cell.size())
+        {
+          selected_indices.push_back(cell[rank]);
+          if (selected_indices.size() == feature_limit)
+          {
+            break;
+          }
+        }
+      }
+    }
+    // Keep detector order for the selected points so descriptor and match ordering is stable.
+    std::sort(selected_indices.begin(), selected_indices.end());
+    std::vector<cv::KeyPoint> selected;
+    selected.reserve(selected_indices.size());
+    for (const auto index : selected_indices)
+    {
+      selected.push_back(candidates[index]);
+    }
+    return selected;
   }
 
   EgoMotionEstimator::Features EgoMotionEstimator::extract(
-      const cv::Mat &gray, const cv::Mat &depth, const sensor_msgs::msg::Image *feature_image_source)
+      const cv::Mat &gray, const cv::Mat &depth, std::vector<cv::KeyPoint> *overlay_keypoints)
   {
     Features features;
-    std::vector<cv::KeyPoint> keypoints;
-    state_->orb->detectAndCompute(gray, cv::noArray(), keypoints, features.descriptors);
-    if (feature_image_source)
+    auto keypoints = detect_distributed_keypoints(gray);
+    if (!keypoints.empty())
     {
-      FeatureImageJob job{*feature_image_source, keypoints};
-      {
-        const std::lock_guard lock(feature_image_mutex_);
-        // Keep only the newest frame waiting to be drawn.
-        pending_feature_image_ = std::move(job);
-      }
-      feature_image_ready_.notify_one();
+      state_->orb->compute(gray, keypoints, features.descriptors);
     }
     if (keypoints.empty())
     {
@@ -106,6 +196,10 @@ namespace continual_object_learning
       features.points.emplace_back(
           static_cast<float>((pixel.x - intrinsics(0, 2)) * z / intrinsics(0, 0)),
           static_cast<float>((pixel.y - intrinsics(1, 2)) * z / intrinsics(1, 1)), z);
+    }
+    if (overlay_keypoints)
+    {
+      *overlay_keypoints = std::move(keypoints);
     }
     return features;
   }
@@ -131,6 +225,10 @@ namespace continual_object_learning
         const auto color = cv_bridge::toCvShare(job.image, {}, encodings::BGR8);
         cv::Mat annotated;
         cv::drawKeypoints(color->image, job.keypoints, annotated, cv::Scalar(0, 255, 0));
+        for (const int index : job.inlier_indices)
+        {
+          cv::circle(annotated, job.keypoints[index].pt, 4, cv::Scalar(255, 0, 0), cv::FILLED, cv::LINE_AA);
+        }
         auto image = cv_bridge::CvImage(job.image.header, encodings::BGR8, annotated).toImageMsg();
         const std::lock_guard image_lock(feature_image_mutex_);
         feature_image_ = std::move(image);
@@ -177,6 +275,7 @@ namespace continual_object_learning
     std::vector<cv::Point3f> points;
     std::vector<cv::Point2f> pixels;
     std::vector<float> depths;
+    std::vector<int> current_indices;
     for (const auto &match : matches)
     {
       if (!used[match.trainIdx])
@@ -185,6 +284,7 @@ namespace continual_object_learning
         points.push_back(reference.points[match.queryIdx]);
         pixels.push_back(current.pixels[match.trainIdx]);
         depths.push_back(current.points[match.trainIdx].z);
+        current_indices.push_back(match.trainIdx);
       }
     }
     if (points.size() < static_cast<std::size_t>(minimum_inliers))
@@ -204,6 +304,8 @@ namespace continual_object_learning
     cv::Rodrigues(rotation, current_from_reference);
     std::vector<cv::Point3f> accepted_points;
     std::vector<cv::Point2f> accepted_pixels;
+    std::vector<int> accepted_indices;
+    accepted_indices.reserve(inliers.size());
     for (const int index : inliers)
     {
       const auto &point = points[index];
@@ -215,6 +317,7 @@ namespace continual_object_learning
       {
         accepted_points.push_back(points[index]);
         accepted_pixels.push_back(pixels[index]);
+        accepted_indices.push_back(current_indices[index]);
       }
     }
 
@@ -236,7 +339,8 @@ namespace continual_object_learning
     }
     const gtsam::Vector3 rotation_vector(rotation[0], rotation[1], rotation[2]);
     const gtsam::Point3 position(translation[0], translation[1], translation[2]);
-    return PoseMatch{gtsam::Pose3(gtsam::Rot3::Expmap(rotation_vector), position).inverse(), count};
+    return PoseMatch{gtsam::Pose3(gtsam::Rot3::Expmap(rotation_vector), position).inverse(),
+                     std::move(accepted_indices)};
   }
 
   gtsam::Pose3 EgoMotionEstimator::pose(const Keyframe &keyframe) const
@@ -272,22 +376,22 @@ namespace continual_object_learning
       {
         continue;
       }
-      const auto result = match(candidate.features, features, revisit_inliers);
-      if (result && result->inlier_count > best.inlier_count)
+      auto result = match(candidate.features, features, revisit_inliers);
+      if (result && result->inlier_indices.size() > best.inlier_indices.size())
       {
-        best = *result;
+        best = std::move(*result);
         selected = &candidate;
       }
     }
     return selected;
   }
 
-  std::optional<geometry_msgs::msg::Pose> EgoMotionEstimator::track(Features current)
+  std::optional<EgoMotionEstimator::TrackingResult> EgoMotionEstimator::track(Features current)
   {
     const auto valid_depths = std::count_if(
         current.points.begin(), current.points.end(), [](const auto &point)
         { return point.z > 0.0F; });
-    
+
     // Very first key-frame
     if (state_->keyframes.empty())
     {
@@ -299,12 +403,12 @@ namespace continual_object_learning
       factors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
           state_->next_id, gtsam::Pose3(), pose_noise(1e-4, 1e-4));
       add_keyframe(std::move(current), gtsam::Pose3(), factors);
-      return to_message(gtsam::Pose3());
+      return TrackingResult{gtsam::Pose3(), {}};
     }
 
     ++state_->frames_since_insertion;
     const Keyframe &latest = state_->keyframes.back();
-    const auto tracking = match(latest.features, current, tracking_inliers);
+    auto tracking = match(latest.features, current, tracking_inliers);
 
     // tracking failed, try to relocalize against the last few keyframes
     if (!tracking)
@@ -323,7 +427,7 @@ namespace continual_object_learning
             reference->id, state_->next_id, revisit.reference_from_camera, state_->odometry_noise);
         add_keyframe(std::move(current), recovered, factors);
       }
-      return to_message(recovered);
+      return TrackingResult{recovered, std::move(revisit.inlier_indices)};
     }
 
     const auto relative = tracking->reference_from_camera;
@@ -332,7 +436,7 @@ namespace continual_object_learning
                        gtsam::Rot3::Logmap(relative.rotation()).norm() > 0.12;
     if (state_->frames_since_insertion < 5 || !moved || valid_depths < revisit_inliers)
     {
-      return to_message(current_pose);
+      return TrackingResult{current_pose, std::move(tracking->inlier_indices)};
     }
 
     gtsam::NonlinearFactorGraph factors;
@@ -345,7 +449,7 @@ namespace continual_object_learning
           past->id, state_->next_id, loop.reference_from_camera, state_->loop_noise);
     }
     add_keyframe(std::move(current), current_pose, factors);
-    return to_message(pose(state_->keyframes.back()));
+    return TrackingResult{pose(state_->keyframes.back()), std::move(tracking->inlier_indices)};
   }
 
   EgoMotionEstimator::EgoMotionEstimator()
@@ -398,13 +502,18 @@ namespace continual_object_learning
       return std::nullopt;
     }
 
-    Features features;
+    FeatureImageJob job;
+    std::optional<TrackingResult> tracking;
     try
     {
       const auto rgb = cv_bridge::toCvShare(rgb_image, {}, encodings::MONO8);
       const auto depth = cv_bridge::toCvShare(depth_image, {});
-      features = extract(rgb->image, depth->image, render_features ? &rgb_image : nullptr);
-      return track(std::move(features));
+      auto features = extract(rgb->image, depth->image, render_features ? &job.keypoints : nullptr);
+      if (render_features)
+      {
+        job.image = rgb_image;
+      }
+      tracking = track(std::move(features));
     }
     catch (const cv_bridge::Exception &)
     {
@@ -412,8 +521,23 @@ namespace continual_object_learning
     }
     catch (const cv::Exception &)
     {
-      return std::nullopt;
+      // The extracted features are still available if tracking fails inside OpenCV.
     }
+
+    if (!job.image.data.empty())
+    {
+      if (tracking)
+      {
+        job.inlier_indices = std::move(tracking->inlier_indices);
+      }
+      {
+        const std::lock_guard lock(feature_image_mutex_);
+        // Keep only the newest frame waiting to be drawn.
+        pending_feature_image_ = std::move(job);
+      }
+      feature_image_ready_.notify_one();
+    }
+    return tracking ? std::optional{to_message(tracking->map_from_camera)} : std::nullopt;
   }
 
 } // namespace continual_object_learning

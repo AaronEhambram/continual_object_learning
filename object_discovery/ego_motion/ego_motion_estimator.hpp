@@ -47,6 +47,7 @@ namespace continual_object_learning
     {
       sensor_msgs::msg::Image image;
       std::vector<cv::KeyPoint> keypoints;
+      std::vector<int> inlier_indices;
     };
 
     struct Features
@@ -65,7 +66,13 @@ namespace continual_object_learning
     struct PoseMatch
     {
       gtsam::Pose3 reference_from_camera;
-      int inlier_count;
+      std::vector<int> inlier_indices;
+    };
+
+    struct TrackingResult
+    {
+      gtsam::Pose3 map_from_camera;
+      std::vector<int> inlier_indices;
     };
 
     struct State
@@ -77,6 +84,7 @@ namespace continual_object_learning
       const cv::Matx33d intrinsics;
       const cv::Mat distortion;
       const cv::Ptr<cv::ORB> orb;
+      const cv::Ptr<cv::ORB> supplemental_orb;
       const cv::BFMatcher matcher{cv::NORM_HAMMING};
       const gtsam::SharedNoiseModel odometry_noise;
       const gtsam::SharedNoiseModel loop_noise;
@@ -87,8 +95,9 @@ namespace continual_object_learning
       std::size_t frames_since_insertion = 0;
     };
 
+    std::vector<cv::KeyPoint> detect_distributed_keypoints(const cv::Mat &gray);
     Features extract(const cv::Mat &gray, const cv::Mat &depth,
-                     const sensor_msgs::msg::Image *feature_image_source);
+                     std::vector<cv::KeyPoint> *overlay_keypoints);
     void render_feature_images();
     std::optional<PoseMatch> match(
         const Features &reference, const Features &current, int minimum_inliers) const;
@@ -96,7 +105,7 @@ namespace continual_object_learning
     void add_keyframe(
         Features features, const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors);
     const Keyframe *find_revisit(const Features &features, bool loop, PoseMatch &best);
-    std::optional<geometry_msgs::msg::Pose> track(Features current);
+    std::optional<TrackingResult> track(Features current);
 
     std::unique_ptr<State> state_;
     mutable std::mutex feature_image_mutex_;
