@@ -13,7 +13,7 @@ namespace continual_object_learning
 {
   namespace
   {
-    constexpr int feature_limit = 650;
+    constexpr int feature_limit = 700;
     constexpr int feature_grid_columns = 8;
     constexpr int feature_grid_rows = 6;
     constexpr int feature_grid_cells = feature_grid_columns * feature_grid_rows;
@@ -22,11 +22,12 @@ namespace continual_object_learning
     constexpr std::size_t distributed_cell_limit = 4 * per_cell_target;
     constexpr int supplemental_fast_threshold = 12;
     constexpr int tracking_inliers = 22;
-    constexpr int revisit_inliers = 36;
+    constexpr int revisit_inliers = 25;
+    constexpr float ratio_threshold = 0.82;
     constexpr std::size_t recent_keyframe_limit = 3;
-    constexpr int historical_candidates = 3;
-    constexpr std::size_t keyframe_cache_limit = 100;
-    constexpr gtsam::Key loop_keyframe_gap = 12;
+    constexpr int historical_candidates = 5;
+    constexpr std::size_t keyframe_cache_limit = 300;
+    constexpr gtsam::Key loop_keyframe_gap = 5;
 
     float depth_in_meters(const cv::Mat &depth, const cv::Point2f &pixel)
     {
@@ -46,6 +47,17 @@ namespace continual_object_learning
         orb_(cv::ORB::create(feature_limit)), supplemental_orb_(cv::ORB::create(feature_limit))
   {
     supplemental_orb_->setFastThreshold(supplemental_fast_threshold);
+    loop_worker_ = std::thread(&VisualOdometry::search_loop_closures, this);
+  }
+
+  VisualOdometry::~VisualOdometry()
+  {
+    {
+      const std::lock_guard lock(loop_mutex_);
+      stop_loop_worker_ = true;
+    }
+    loop_ready_.notify_one();
+    loop_worker_.join();
   }
 
   std::vector<cv::KeyPoint> VisualOdometry::detect_distributed_keypoints(const cv::Mat &gray)
@@ -172,19 +184,20 @@ namespace continual_object_learning
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::match(
       const Keyframe &keyframe, const Features &current, int minimum_inliers) const
   {
-    const auto &reference = keyframe.features;
+    const auto &reference = *keyframe.features;
     if (reference.descriptors.rows < minimum_inliers || current.descriptors.rows < minimum_inliers)
     {
       return std::nullopt;
     }
 
     std::vector<std::vector<cv::DMatch>> neighbors;
-    matcher_.knnMatch(reference.descriptors, current.descriptors, neighbors, 2);
+    const cv::BFMatcher matcher(cv::NORM_HAMMING);
+    matcher.knnMatch(reference.descriptors, current.descriptors, neighbors, 2);
     std::vector<cv::DMatch> matches;
     for (const auto &pair : neighbors)
     {
       if (pair.size() == 2 && reference.points[pair[0].queryIdx].z > 0.0F &&
-          pair[0].distance < 0.75F * pair[1].distance)
+          pair[0].distance < ratio_threshold * pair[1].distance)
       {
         matches.push_back(pair[0]);
       }
@@ -276,7 +289,9 @@ namespace continual_object_learning
 
   void VisualOdometry::add_keyframe(gtsam::Key id, Features features)
   {
-    keyframes_.push_back({id, std::move(features)});
+    Keyframe keyframe{id, std::make_shared<const Features>(std::move(features))};
+    const std::lock_guard lock(loop_mutex_);
+    keyframes_.push_back(std::move(keyframe));
     if (keyframes_.size() > keyframe_cache_limit)
     {
       // Keep the first view available for relocalization at the start of the sequence.
@@ -296,31 +311,14 @@ namespace continual_object_learning
     return cached;
   }
 
-  std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(
-      const Features &features, std::optional<gtsam::Key> loop_key,
-      std::optional<gtsam::Key> visual_reference)
+  std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(const Features &features)
   {
-    if (loop_key && *loop_key < loop_keyframe_gap)
-    {
-      return std::nullopt;
-    }
-    const std::size_t excluded_recent = loop_key ? 1 : recent_keyframe_limit;
-    auto candidate_end = keyframes_.end() - std::min(keyframes_.size(), excluded_recent);
-    if (loop_key)
-    {
-      candidate_end = std::upper_bound(keyframes_.begin(), candidate_end, *loop_key - loop_keyframe_gap,
-                                       [](gtsam::Key id, const Keyframe &keyframe) { return id < keyframe.id; });
-    }
-    const auto candidate_count = static_cast<std::size_t>(candidate_end - keyframes_.begin());
+    const auto candidate_count = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
     const std::size_t attempts = std::min(candidate_count, static_cast<std::size_t>(historical_candidates));
     std::optional<PoseMatch> best;
     for (std::size_t i = 0; i < attempts; ++i)
     {
       const auto &candidate = keyframes_[revisit_cursor_++ % candidate_count];
-      if (visual_reference == candidate.id)
-      {
-        continue;
-      }
       auto result = match(candidate, features, revisit_inliers);
       if (result && (!best || result->inlier_indices.size() > best->inlier_indices.size()))
       {
@@ -330,10 +328,91 @@ namespace continual_object_learning
     return best;
   }
 
-  std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_loop_closure(
-      const Features &current, gtsam::Key next_id, std::optional<gtsam::Key> visual_reference)
+  void VisualOdometry::queue_loop_closure(
+      gtsam::Key keyframe_id, std::optional<gtsam::Key> visual_reference)
   {
-    return find_revisit(current, next_id, visual_reference);
+    if (keyframe_id < loop_keyframe_gap)
+    {
+      return;
+    }
+    {
+      const std::lock_guard lock(loop_mutex_);
+      if (keyframes_.empty() || keyframes_.back().id != keyframe_id ||
+          keyframes_.front().id > keyframe_id - loop_keyframe_gap)
+      {
+        return;
+      }
+      // Keep the newest waiting search when the worker is busy.
+      pending_loop_ = LoopJob{keyframe_id, keyframes_.back().features, visual_reference};
+    }
+    loop_ready_.notify_one();
+  }
+
+  std::vector<VisualOdometry::LoopMatch> VisualOdometry::take_loop_closures()
+  {
+    const std::lock_guard lock(loop_mutex_);
+    return std::exchange(completed_loops_, {});
+  }
+
+  void VisualOdometry::search_loop_closures()
+  {
+    while (true)
+    {
+      std::unique_lock lock(loop_mutex_);
+      loop_ready_.wait(lock, [this] { return stop_loop_worker_ || pending_loop_.has_value(); });
+      if (stop_loop_worker_)
+      {
+        return;
+      }
+      const auto job = std::move(*pending_loop_);
+      pending_loop_.reset();
+      const auto latest_reference = job.keyframe_id - loop_keyframe_gap;
+      std::optional<PoseMatch> best;
+      gtsam::Key next_reference = 0;
+      while (true)
+      {
+        const auto target = job.target.lock();
+        if (!target)
+        {
+          break;
+        }
+        // Resume by ID because an eviction can shift indices between comparisons.
+        const auto it = std::lower_bound(keyframes_.cbegin(), keyframes_.cend(), next_reference,
+                                         [](const Keyframe &frame, gtsam::Key id) { return frame.id < id; });
+        if (it == keyframes_.cend() || it->id > latest_reference)
+        {
+          break;
+        }
+        next_reference = it->id + 1;
+        if (job.visual_reference == it->id)
+        {
+          continue;
+        }
+        const auto candidate = *it;
+        lock.unlock();
+        try
+        {
+          auto result = match(candidate, *target, revisit_inliers);
+          if (result && (!best || result->inlier_indices.size() > best->inlier_indices.size()))
+          {
+            best = std::move(result);
+          }
+        }
+        catch (const cv::Exception &)
+        {
+          // A failed match does not stop the rest of the search.
+        }
+        lock.lock();
+        if (stop_loop_worker_)
+        {
+          return;
+        }
+      }
+      if (best)
+      {
+        completed_loops_.push_back({best->reference_id, job.keyframe_id, std::move(best->reference_from_camera)});
+      }
+    }
   }
 
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::estimate(const Features &current)
@@ -358,7 +437,7 @@ namespace continual_object_learning
     {
       return best;
     }
-    auto revisit = find_revisit(current, std::nullopt);
+    auto revisit = find_revisit(current);
     if (revisit)
     {
       revisit->relocalized = true;

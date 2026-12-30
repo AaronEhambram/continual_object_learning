@@ -1,9 +1,13 @@
 #ifndef CONTINUAL_OBJECT_LEARNING__VISUAL_ODOMETRY_HPP_
 #define CONTINUAL_OBJECT_LEARNING__VISUAL_ODOMETRY_HPP_
 
+#include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "gtsam/geometry/Pose3.h"
@@ -38,7 +42,15 @@ namespace continual_object_learning
       bool recent;
     };
 
+    struct LoopMatch
+    {
+      gtsam::Key reference_id;
+      gtsam::Key keyframe_id;
+      gtsam::Pose3 reference_from_camera;
+    };
+
     VisualOdometry(cv::Size size, const cv::Matx33d &intrinsics, const cv::Mat &distortion);
+    ~VisualOdometry();
 
     Features extract(const cv::Mat &gray, const cv::Mat &depth,
                      std::vector<cv::KeyPoint> *overlay_keypoints = nullptr);
@@ -47,30 +59,43 @@ namespace continual_object_learning
     bool can_add_keyframe(const Features &features) const;
     void add_keyframe(gtsam::Key id, Features features);
     std::vector<CachedKeyframe> cached_keyframes() const;
-    std::optional<PoseMatch> find_loop_closure(
-        const Features &current, gtsam::Key next_id, std::optional<gtsam::Key> visual_reference);
+    void queue_loop_closure(gtsam::Key keyframe_id, std::optional<gtsam::Key> visual_reference);
+    std::vector<LoopMatch> take_loop_closures();
 
   private:
     struct Keyframe
     {
       gtsam::Key id;
-      Features features;
+      std::shared_ptr<const Features> features;
+    };
+
+    struct LoopJob
+    {
+      gtsam::Key keyframe_id;
+      std::weak_ptr<const Features> target;
+      std::optional<gtsam::Key> visual_reference;
     };
 
     std::vector<cv::KeyPoint> detect_distributed_keypoints(const cv::Mat &gray);
     std::optional<PoseMatch> match(const Keyframe &reference, const Features &current, int minimum_inliers) const;
-    std::optional<PoseMatch> find_revisit(
-        const Features &features, std::optional<gtsam::Key> loop_key,
-        std::optional<gtsam::Key> visual_reference = std::nullopt);
+    std::optional<PoseMatch> find_revisit(const Features &features);
+    void search_loop_closures();
 
     const cv::Size size_;
     const cv::Matx33d intrinsics_;
     const cv::Mat distortion_;
     const cv::Ptr<cv::ORB> orb_;
     const cv::Ptr<cv::ORB> supplemental_orb_;
-    const cv::BFMatcher matcher_{cv::NORM_HAMMING};
+    // The estimator mutates the cache under loop_mutex_. The loop worker only borrows entries.
     std::deque<Keyframe> keyframes_;
     std::size_t revisit_cursor_ = 0;
+
+    std::mutex loop_mutex_;
+    std::condition_variable loop_ready_;
+    std::optional<LoopJob> pending_loop_;
+    std::vector<LoopMatch> completed_loops_;
+    bool stop_loop_worker_ = false;
+    std::thread loop_worker_;
   };
 }
 

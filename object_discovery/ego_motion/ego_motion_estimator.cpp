@@ -130,8 +130,41 @@ namespace continual_object_learning
     keyframe_path_update_stamp_ = stamp;
   }
 
+  void EgoMotionEstimator::apply_loop_closures()
+  {
+    if (!state_)
+    {
+      return;
+    }
+    const auto matches = state_->visual_odometry.take_loop_closures();
+    if (matches.empty())
+    {
+      return;
+    }
+
+    gtsam::NonlinearFactorGraph factors;
+    const auto keyframe_count = state_->keyframe_stamps.size();
+    std::vector<LoopClosure> closures;
+    for (const auto &match : matches)
+    {
+      if (match.reference_id < keyframe_count && match.keyframe_id < keyframe_count)
+      {
+        factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+            match.reference_id, match.keyframe_id, match.reference_from_camera, state_->loop_noise);
+        closures.push_back({match.reference_id, match.keyframe_id});
+      }
+    }
+    if (!factors.empty())
+    {
+      state_->graph.update(factors);
+      state_->loop_closures.insert(state_->loop_closures.end(), closures.begin(), closures.end());
+      keyframe_path_update_stamp_ = state_->keyframe_stamps.back();
+    }
+  }
+
   std::optional<nav_msgs::msg::Path> EgoMotionEstimator::take_keyframe_path_update()
   {
+    apply_loop_closures();
     if (!keyframe_path_update_stamp_)
     {
       return std::nullopt;
@@ -285,21 +318,11 @@ namespace continual_object_learning
         factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
             depth.anchor, next_id, depth.anchor_from_camera, noise);
       }
-      std::optional<gtsam::Key> loop_reference;
+      add_keyframe(std::move(current), stamp, current_pose, factors, usable_visual_keyframe);
       if (usable_visual_keyframe && !visual_revisit)
       {
         const auto reference = visual ? std::optional{visual->reference_id} : std::nullopt;
-        if (const auto loop = state_->visual_odometry.find_loop_closure(current, next_id, reference))
-        {
-          factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-              loop->reference_id, next_id, loop->reference_from_camera, state_->loop_noise);
-          loop_reference = loop->reference_id;
-        }
-      }
-      add_keyframe(std::move(current), stamp, current_pose, factors, usable_visual_keyframe);
-      if (loop_reference)
-      {
-        state_->loop_closures.push_back({*loop_reference, next_id});
+        state_->visual_odometry.queue_loop_closure(next_id, reference);
       }
       current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id);
     }
@@ -388,6 +411,7 @@ namespace continual_object_learning
       return std::nullopt;
     }
     const auto motion = depth_result.get();
+    apply_loop_closures();
     auto tracking = track(std::move(features), rgb_image.header.stamp, std::move(visual), motion);
 
     // feature image

@@ -105,6 +105,7 @@ namespace continual_object_learning
     void add_keyframe(
         VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
         const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features);
+    void apply_loop_closures();
     void advance_depth_track(const std::optional<DepthOdometry::Motion> &motion);
     std::optional<TrackingResult> track(
         VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,

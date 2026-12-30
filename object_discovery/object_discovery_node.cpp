@@ -40,7 +40,11 @@ namespace continual_object_learning
       "~/visual_keyframes", rclcpp::QoS(1).reliable().transient_local());
     feature_image_publisher_ = create_publisher<Image>("~/feature_image", rclcpp::QoS(1).reliable());
     feature_image_timer_ = create_wall_timer(
-      std::chrono::milliseconds(20), [this] { publish_feature_image(); });
+      std::chrono::milliseconds(20), [this]
+      {
+        publish_feature_image();
+        publish_keyframe_path();
+      });
   }
 
   bool ObjectDiscoveryNode::same_calibration(const CameraInfo &left, const CameraInfo &right)
