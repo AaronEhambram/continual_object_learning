@@ -1,9 +1,24 @@
 #ifndef CONTINUAL_OBJECT_LEARNING__EGO_MOTION_ESTIMATOR_HPP_
 #define CONTINUAL_OBJECT_LEARNING__EGO_MOTION_ESTIMATOR_HPP_
 
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "geometry_msgs/msg/pose.hpp"
+#include "gtsam/geometry/Pose3.h"
+#include "gtsam/inference/Key.h"
+#include "gtsam/linear/NoiseModel.h"
+#include "gtsam/nonlinear/ISAM2.h"
+#include "gtsam/nonlinear/NonlinearFactorGraph.h"
+#include "opencv2/core.hpp"
+#include "opencv2/features2d.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
 
@@ -13,19 +28,83 @@ namespace continual_object_learning
   class EgoMotionEstimator
   {
   public:
-    void set_calibration(
-        const sensor_msgs::msg::CameraInfo &rgb_camera_info,
-        const sensor_msgs::msg::CameraInfo &depth_camera_info);
+    EgoMotionEstimator();
+    ~EgoMotionEstimator();
 
-    // Returns std::nullopt until pose estimation is implemented.
+    bool set_calibration(const sensor_msgs::msg::CameraInfo &rgb_camera_info);
+
+    // Depth must be registered to RGB. The pose maps RGB optical coordinates into the map frame.
+    // Returns std::nullopt while initializing or whenever tracking is unreliable.
     std::optional<geometry_msgs::msg::Pose> estimate_pose(
         const sensor_msgs::msg::Image &rgb_image,
-        const sensor_msgs::msg::Image &depth_image);
+        const sensor_msgs::msg::Image &depth_image,
+        bool render_features = false);
+
+    sensor_msgs::msg::Image::ConstSharedPtr latest_feature_image() const;
 
   private:
-    sensor_msgs::msg::CameraInfo rgb_camera_info_;
-    sensor_msgs::msg::CameraInfo depth_camera_info_;
-    bool calibration_set_ = false;
+    struct FeatureImageJob
+    {
+      sensor_msgs::msg::Image image;
+      std::vector<cv::KeyPoint> keypoints;
+    };
+
+    struct Features
+    {
+      cv::Mat descriptors;
+      std::vector<cv::Point2f> pixels;
+      std::vector<cv::Point3f> points;
+    };
+
+    struct Keyframe
+    {
+      gtsam::Key id;
+      Features features;
+    };
+
+    struct PoseMatch
+    {
+      gtsam::Pose3 reference_from_camera;
+      int inlier_count;
+    };
+
+    struct State
+    {
+      explicit State(const sensor_msgs::msg::CameraInfo &info);
+
+      const cv::Size size;
+      const std::string frame_id;
+      const cv::Matx33d intrinsics;
+      const cv::Mat distortion;
+      const cv::Ptr<cv::ORB> orb;
+      const cv::BFMatcher matcher{cv::NORM_HAMMING};
+      const gtsam::SharedNoiseModel odometry_noise;
+      const gtsam::SharedNoiseModel loop_noise;
+      gtsam::ISAM2 graph;
+      std::deque<Keyframe> keyframes;
+      gtsam::Key next_id = 0;
+      std::size_t revisit_cursor = 0;
+      std::size_t frames_since_insertion = 0;
+    };
+
+    Features extract(const cv::Mat &gray, const cv::Mat &depth,
+                     const sensor_msgs::msg::Image *feature_image_source);
+    void render_feature_images();
+    std::optional<PoseMatch> match(
+        const Features &reference, const Features &current, int minimum_inliers) const;
+    gtsam::Pose3 pose(const Keyframe &keyframe) const;
+    void add_keyframe(
+        Features features, const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors);
+    const Keyframe *find_revisit(const Features &features, bool loop, PoseMatch &best);
+    std::optional<geometry_msgs::msg::Pose> track(Features current);
+
+    std::unique_ptr<State> state_;
+    mutable std::mutex feature_image_mutex_;
+    std::condition_variable feature_image_ready_;
+    std::optional<FeatureImageJob> pending_feature_image_;
+    sensor_msgs::msg::Image::ConstSharedPtr feature_image_;
+    bool stop_feature_renderer_ = false;
+    std::thread feature_renderer_;
   };
 
 } // namespace continual_object_learning

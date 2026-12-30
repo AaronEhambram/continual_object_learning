@@ -22,6 +22,10 @@ def generate_launch_description():
             default_value='package://continual_object_learning/config/xtion_depth.yaml',
             description='Depth calibration URL.',
         ),
+        DeclareLaunchArgument(
+            'depth_registration', default_value='false',
+            description='Align the depth image with the RGB optical frame.',
+        ),
         Node(
             package='openni2_camera',
             executable='openni2_camera_driver',
@@ -39,7 +43,7 @@ def generate_launch_description():
                 'use_device_time': True,
                 'color_time_offset': 0.0,
                 'depth_time_offset': 0.0,
-                'depth_registration': False,
+                'depth_registration': ParameterValue(LaunchConfiguration('depth_registration'), value_type=bool),
                 'rgb_frame_id': 'camera_rgb_optical_frame',
                 'depth_frame_id': 'camera_depth_optical_frame',
             }],

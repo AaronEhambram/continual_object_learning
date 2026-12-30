@@ -18,6 +18,7 @@ def generate_launch_description():
     return LaunchDescription([
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(xtion_launch)),
+            launch_arguments={'depth_registration': 'true'}.items(),
         ),
         Node(
             package='continual_object_learning',
