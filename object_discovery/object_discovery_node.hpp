@@ -6,6 +6,7 @@
 #include "message_filters/subscriber.h"
 #include "message_filters/sync_policies/approximate_time.h"
 #include "message_filters/synchronizer.h"
+#include "nav_msgs/msg/path.hpp"
 #include "rclcpp/node.hpp"
 #include "rclcpp/subscription.hpp"
 #include "rclcpp/timer.hpp"
@@ -30,6 +31,7 @@ namespace continual_object_learning
     void update_calibration(const CameraInfo::ConstSharedPtr &incoming);
     void on_rgbd_frame(const Image::ConstSharedPtr &rgb, const Image::ConstSharedPtr &depth);
     void publish_feature_image();
+    void publish_keyframe_path();
 
     EgoMotionEstimator estimator_;
     message_filters::Subscriber<Image> rgb_image_subscription_;
@@ -38,6 +40,7 @@ namespace continual_object_learning
     CameraInfo::ConstSharedPtr rgb_camera_info_;
     rclcpp::Subscription<CameraInfo>::SharedPtr rgb_camera_info_subscription_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframe_path_publisher_;
     rclcpp::Publisher<Image>::SharedPtr feature_image_publisher_;
     Image::ConstSharedPtr last_published_feature_image_;
     rclcpp::TimerBase::SharedPtr feature_image_timer_;

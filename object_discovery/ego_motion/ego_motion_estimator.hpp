@@ -11,12 +11,14 @@
 #include <thread>
 #include <vector>
 
+#include "builtin_interfaces/msg/time.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "gtsam/geometry/Pose3.h"
 #include "gtsam/inference/Key.h"
 #include "gtsam/linear/NoiseModel.h"
 #include "gtsam/nonlinear/ISAM2.h"
 #include "gtsam/nonlinear/NonlinearFactorGraph.h"
+#include "nav_msgs/msg/path.hpp"
 #include "opencv2/core.hpp"
 #include "opencv2/features2d.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
@@ -41,6 +43,9 @@ namespace continual_object_learning
         bool render_features = false);
 
     sensor_msgs::msg::Image::ConstSharedPtr latest_feature_image() const;
+
+    // Returns the optimized keyframe path after a graph update or reset.
+    std::optional<nav_msgs::msg::Path> take_keyframe_path_update();
 
   private:
     struct FeatureImageJob
@@ -90,7 +95,8 @@ namespace continual_object_learning
       const gtsam::SharedNoiseModel loop_noise;
       gtsam::ISAM2 graph;
       std::deque<Keyframe> keyframes;
-      gtsam::Key next_id = 0;
+      // Graph keys are consecutive indices into this history, including evicted tracking keyframes.
+      std::vector<builtin_interfaces::msg::Time> keyframe_stamps;
       std::size_t revisit_cursor = 0;
       std::size_t frames_since_insertion = 0;
     };
@@ -103,11 +109,13 @@ namespace continual_object_learning
         const Features &reference, const Features &current, int minimum_inliers) const;
     gtsam::Pose3 pose(const Keyframe &keyframe) const;
     void add_keyframe(
-        Features features, const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors);
+        Features features, const builtin_interfaces::msg::Time &stamp,
+        const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors);
     const Keyframe *find_revisit(const Features &features, bool loop, PoseMatch &best);
-    std::optional<TrackingResult> track(Features current);
+    std::optional<TrackingResult> track(Features current, const builtin_interfaces::msg::Time &stamp);
 
     std::unique_ptr<State> state_;
+    std::optional<builtin_interfaces::msg::Time> keyframe_path_update_stamp_;
     mutable std::mutex feature_image_mutex_;
     std::condition_variable feature_image_ready_;
     std::optional<FeatureImageJob> pending_feature_image_;

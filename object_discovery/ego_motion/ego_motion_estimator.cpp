@@ -349,18 +349,48 @@ namespace continual_object_learning
   }
 
   void EgoMotionEstimator::add_keyframe(
-      Features features, const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors)
+      Features features, const builtin_interfaces::msg::Time &stamp,
+      const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors)
   {
+    const gtsam::Key id = state_->keyframe_stamps.size();
     gtsam::Values values;
-    values.insert(state_->next_id, initial);
+    values.insert(id, initial);
     state_->graph.update(factors, values);
-    state_->keyframes.push_back({state_->next_id++, std::move(features)});
+    state_->keyframe_stamps.push_back(stamp);
+    state_->keyframes.push_back({id, std::move(features)});
     if (state_->keyframes.size() > keyframe_cache_limit)
     {
       // Keep the first view available for relocalization at the start of the sequence.
       state_->keyframes.erase(state_->keyframes.begin() + 1);
     }
     state_->frames_since_insertion = 0;
+    keyframe_path_update_stamp_ = stamp;
+  }
+
+  std::optional<nav_msgs::msg::Path> EgoMotionEstimator::take_keyframe_path_update()
+  {
+    if (!keyframe_path_update_stamp_)
+    {
+      return std::nullopt;
+    }
+
+    nav_msgs::msg::Path path;
+    path.header.frame_id = "map";
+    path.header.stamp = *keyframe_path_update_stamp_;
+    if (state_ && !state_->keyframe_stamps.empty())
+    {
+      const auto poses = state_->graph.calculateEstimate();
+      path.poses.reserve(state_->keyframe_stamps.size());
+      for (std::size_t i = 0; i < state_->keyframe_stamps.size(); ++i)
+      {
+        auto &entry = path.poses.emplace_back();
+        entry.header.frame_id = path.header.frame_id;
+        entry.header.stamp = state_->keyframe_stamps[i];
+        entry.pose = to_message(poses.at<gtsam::Pose3>(i));
+      }
+    }
+    keyframe_path_update_stamp_.reset();
+    return path;
   }
 
   const EgoMotionEstimator::Keyframe *EgoMotionEstimator::find_revisit(
@@ -372,7 +402,7 @@ namespace continual_object_learning
     for (std::size_t i = 0; i < attempts; ++i)
     {
       const Keyframe &candidate = state_->keyframes[state_->revisit_cursor++ % candidate_count];
-      if (loop && state_->next_id - candidate.id < loop_keyframe_gap)
+      if (loop && state_->keyframe_stamps.size() - candidate.id < loop_keyframe_gap)
       {
         continue;
       }
@@ -386,8 +416,10 @@ namespace continual_object_learning
     return selected;
   }
 
-  std::optional<EgoMotionEstimator::TrackingResult> EgoMotionEstimator::track(Features current)
+  std::optional<EgoMotionEstimator::TrackingResult> EgoMotionEstimator::track(
+      Features current, const builtin_interfaces::msg::Time &stamp)
   {
+    const gtsam::Key next_id = state_->keyframe_stamps.size();
     const auto valid_depths = std::count_if(
         current.points.begin(), current.points.end(), [](const auto &point)
         { return point.z > 0.0F; });
@@ -401,8 +433,8 @@ namespace continual_object_learning
       }
       gtsam::NonlinearFactorGraph factors;
       factors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
-          state_->next_id, gtsam::Pose3(), pose_noise(1e-4, 1e-4));
-      add_keyframe(std::move(current), gtsam::Pose3(), factors);
+          next_id, gtsam::Pose3(), pose_noise(1e-4, 1e-4));
+      add_keyframe(std::move(current), stamp, gtsam::Pose3(), factors);
       return TrackingResult{gtsam::Pose3(), {}};
     }
 
@@ -424,8 +456,8 @@ namespace continual_object_learning
       {
         gtsam::NonlinearFactorGraph factors;
         factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-            reference->id, state_->next_id, revisit.reference_from_camera, state_->odometry_noise);
-        add_keyframe(std::move(current), recovered, factors);
+            reference->id, next_id, revisit.reference_from_camera, state_->odometry_noise);
+        add_keyframe(std::move(current), stamp, recovered, factors);
       }
       return TrackingResult{recovered, std::move(revisit.inlier_indices)};
     }
@@ -441,14 +473,14 @@ namespace continual_object_learning
 
     gtsam::NonlinearFactorGraph factors;
     factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-        latest.id, state_->next_id, relative, state_->odometry_noise);
+        latest.id, next_id, relative, state_->odometry_noise);
     PoseMatch loop{};
     if (const Keyframe *past = find_revisit(current, true, loop))
     {
       factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-          past->id, state_->next_id, loop.reference_from_camera, state_->loop_noise);
+          past->id, next_id, loop.reference_from_camera, state_->loop_noise);
     }
-    add_keyframe(std::move(current), current_pose, factors);
+    add_keyframe(std::move(current), stamp, current_pose, factors);
     return TrackingResult{pose(state_->keyframes.back()), std::move(tracking->inlier_indices)};
   }
 
@@ -469,6 +501,10 @@ namespace continual_object_learning
 
   bool EgoMotionEstimator::set_calibration(const sensor_msgs::msg::CameraInfo &info)
   {
+    if (state_ && !state_->keyframe_stamps.empty())
+    {
+      keyframe_path_update_stamp_ = info.header.stamp;
+    }
     const auto finite = [](double value)
     { return std::isfinite(value); };
     const bool valid_distortion = info.d.empty() ||
@@ -513,7 +549,7 @@ namespace continual_object_learning
       {
         job.image = rgb_image;
       }
-      tracking = track(std::move(features));
+      tracking = track(std::move(features), rgb_image.header.stamp);
     }
     catch (const cv_bridge::Exception &)
     {

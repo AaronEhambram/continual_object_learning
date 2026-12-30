@@ -31,6 +31,8 @@ namespace continual_object_learning
           update_calibration(info);
         });
     pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>("~/camera_pose", qos);
+    keyframe_path_publisher_ = create_publisher<nav_msgs::msg::Path>(
+      "~/keyframe_path", rclcpp::QoS(1).reliable().transient_local());
     feature_image_publisher_ = create_publisher<Image>("~/feature_image", rclcpp::QoS(1).reliable());
     feature_image_timer_ = create_wall_timer(
       std::chrono::milliseconds(20), [this] { publish_feature_image(); });
@@ -63,6 +65,7 @@ namespace continual_object_learning
     {
       RCLCPP_WARN(get_logger(), "RGB calibration is invalid or unsupported");
     }
+    publish_keyframe_path();
   }
 
   void ObjectDiscoveryNode::on_rgbd_frame(
@@ -91,6 +94,7 @@ namespace continual_object_learning
       transform.transform.rotation = pose->orientation;
       tf_broadcaster_.sendTransform(transform);
     }
+    publish_keyframe_path();
 
     RCLCPP_INFO_ONCE(
         get_logger(), "Received first synchronized RGB-D frame (RGB %ux%u %s, depth %ux%u %s)",
@@ -105,6 +109,14 @@ namespace continual_object_learning
     {
       feature_image_publisher_->publish(*image);
       last_published_feature_image_ = std::move(image);
+    }
+  }
+
+  void ObjectDiscoveryNode::publish_keyframe_path()
+  {
+    if (const auto path = estimator_.take_keyframe_path_update())
+    {
+      keyframe_path_publisher_->publish(*path);
     }
   }
 

@@ -2,10 +2,12 @@ cmake_minimum_required(VERSION 3.8)
 project(continual_object_learning)
 
 find_package(ament_cmake REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(GTSAM 4.2 REQUIRED)
 find_package(message_filters REQUIRED)
+find_package(nav_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d calib3d)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -18,7 +20,7 @@ add_executable(object_discovery_node
 )
 target_compile_features(object_discovery_node PRIVATE cxx_std_17)
 ament_target_dependencies(object_discovery_node
-  cv_bridge geometry_msgs message_filters rclcpp sensor_msgs tf2_ros
+  builtin_interfaces cv_bridge geometry_msgs message_filters nav_msgs rclcpp sensor_msgs tf2_ros
 )
 target_link_libraries(object_discovery_node gtsam ${OpenCV_LIBS} Threads::Threads)
 
