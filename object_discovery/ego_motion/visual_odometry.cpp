@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 #include "opencv2/calib3d.hpp"
@@ -28,6 +29,7 @@ namespace continual_object_learning
     constexpr int historical_candidates = 5;
     constexpr std::size_t keyframe_cache_limit = 300;
     constexpr gtsam::Key loop_keyframe_gap = 5;
+    constexpr std::size_t loop_closure_candidates_per_frame = 5;
 
     float depth_in_meters(const cv::Mat &depth, const cv::Point2f &pixel)
     {
@@ -331,7 +333,7 @@ namespace continual_object_learning
   void VisualOdometry::queue_loop_closure(
       gtsam::Key keyframe_id, std::optional<gtsam::Key> visual_reference)
   {
-    if (keyframe_id < loop_keyframe_gap)
+    if (loop_closure_candidates_per_frame == 0 || keyframe_id < loop_keyframe_gap)
     {
       return;
     }
@@ -356,6 +358,12 @@ namespace continual_object_learning
 
   void VisualOdometry::search_loop_closures()
   {
+    struct RankedMatch
+    {
+      LoopMatch match;
+      std::size_t inlier_count;
+    };
+
     while (true)
     {
       std::unique_lock lock(loop_mutex_);
@@ -367,7 +375,7 @@ namespace continual_object_learning
       const auto job = std::move(*pending_loop_);
       pending_loop_.reset();
       const auto latest_reference = job.keyframe_id - loop_keyframe_gap;
-      std::optional<PoseMatch> best;
+      std::vector<RankedMatch> matches;
       gtsam::Key next_reference = 0;
       while (true)
       {
@@ -393,9 +401,10 @@ namespace continual_object_learning
         try
         {
           auto result = match(candidate, *target, revisit_inliers);
-          if (result && (!best || result->inlier_indices.size() > best->inlier_indices.size()))
+          if (result)
           {
-            best = std::move(result);
+            matches.push_back({{result->reference_id, job.keyframe_id, std::move(result->reference_from_camera)},
+                               result->inlier_indices.size()});
           }
         }
         catch (const cv::Exception &)
@@ -408,10 +417,19 @@ namespace continual_object_learning
           return;
         }
       }
-      if (best)
-      {
-        completed_loops_.push_back({best->reference_id, job.keyframe_id, std::move(best->reference_from_camera)});
-      }
+      const auto count = std::min(matches.size(), loop_closure_candidates_per_frame);
+      const auto selected_end = matches.begin() + count;
+      std::partial_sort(matches.begin(), selected_end, matches.end(),
+                        [](const RankedMatch &left, const RankedMatch &right)
+                        {
+                          if (left.inlier_count == right.inlier_count)
+                          {
+                            return left.match.reference_id < right.match.reference_id;
+                          }
+                          return left.inlier_count > right.inlier_count;
+                        });
+      std::transform(matches.begin(), selected_end, std::back_inserter(completed_loops_),
+                     [](RankedMatch &candidate) { return std::move(candidate.match); });
     }
   }
 
