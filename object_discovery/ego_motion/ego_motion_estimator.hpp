@@ -58,6 +58,7 @@ namespace continual_object_learning
 
     // Cached visual keyframe IDs are indices into the optimized keyframe path.
     std::vector<VisualOdometry::CachedKeyframe> cached_visual_keyframes() const;
+    std::size_t visual_cache_revision() const;
 
   private:
     struct FeatureImageJob

@@ -12,6 +12,7 @@
 
 #include "gtsam/geometry/Pose3.h"
 #include "gtsam/inference/Key.h"
+#include "keyframe_coverage.hpp"
 #include "opencv2/core.hpp"
 #include "opencv2/features2d.hpp"
 
@@ -40,6 +41,7 @@ namespace continual_object_learning
     {
       gtsam::Key id;
       bool recent;
+      double redundancy;
     };
 
     struct LoopMatch
@@ -59,6 +61,7 @@ namespace continual_object_learning
     bool can_add_keyframe(const Features &features) const;
     void add_keyframe(gtsam::Key id, Features features);
     std::vector<CachedKeyframe> cached_keyframes() const;
+    std::size_t cache_revision() const;
     void queue_loop_closure(gtsam::Key keyframe_id, std::optional<gtsam::Key> visual_reference);
     std::vector<LoopMatch> take_loop_closures();
 
@@ -69,6 +72,19 @@ namespace continual_object_learning
       std::shared_ptr<const Features> features;
     };
 
+    struct CacheEntry : Keyframe
+    {
+      KeyframeCoverage coverage;
+      // Exclusive upper bound for historical comparisons still owed by the deletion worker.
+      gtsam::Key history_before;
+    };
+
+    struct Overlap
+    {
+      KeyframeCoverage::Mask reference;
+      KeyframeCoverage::Mask target;
+    };
+
     struct LoopJob
     {
       gtsam::Key keyframe_id;
@@ -77,7 +93,12 @@ namespace continual_object_learning
     };
 
     std::vector<cv::KeyPoint> detect_distributed_keypoints(const cv::Mat &gray);
-    std::optional<PoseMatch> match(const Keyframe &reference, const Features &current, int minimum_inliers) const;
+    std::optional<PoseMatch> match(const Keyframe &reference, const Features &current,
+                                   int minimum_inliers, Overlap *overlap = nullptr) const;
+    std::optional<PoseMatch> match_keyframes(const Keyframe &reference, const Keyframe &target);
+    void record_overlap(gtsam::Key reference, gtsam::Key target, const Overlap &overlap);
+    std::deque<CacheEntry>::iterator find_keyframe(gtsam::Key id);
+    CacheEntry remove_redundant_keyframe();
     std::optional<PoseMatch> find_revisit(const Features &features);
     void search_loop_closures();
     void remove_keyframes();
@@ -90,11 +111,12 @@ namespace continual_object_learning
     const cv::Ptr<cv::ORB> supplemental_orb_;
     // Both workers share the cache lock. Copy keyframe handles before matching outside it.
     mutable std::mutex cache_mutex_;
-    std::deque<Keyframe> keyframes_;
+    std::deque<CacheEntry> keyframes_;
+    std::size_t cache_revision_ = 0;
     std::size_t revisit_cursor_ = 0;
 
     std::condition_variable loop_ready_;
-    std::condition_variable eviction_ready_;
+    std::condition_variable deletion_ready_;
     std::optional<LoopJob> pending_loop_;
     std::vector<LoopMatch> completed_loops_;
     bool stopping_ = false;

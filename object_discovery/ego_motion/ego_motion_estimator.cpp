@@ -200,6 +200,11 @@ namespace continual_object_learning
     return state_ ? state_->visual_odometry.cached_keyframes() : std::vector<VisualOdometry::CachedKeyframe>{};
   }
 
+  std::size_t EgoMotionEstimator::visual_cache_revision() const
+  {
+    return state_ ? state_->visual_odometry.cache_revision() : 0;
+  }
+
   void EgoMotionEstimator::advance_depth_track(const std::optional<DepthOdometry::Motion> &motion)
   {
     if (!motion || !state_->depth_track)

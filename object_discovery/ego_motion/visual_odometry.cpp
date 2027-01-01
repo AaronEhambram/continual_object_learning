@@ -14,7 +14,7 @@ namespace continual_object_learning
 {
   namespace
   {
-    constexpr int feature_limit = 700;
+    constexpr int feature_limit = KeyframeCoverage::feature_limit;
     constexpr int feature_grid_columns = 8;
     constexpr int feature_grid_rows = 6;
     constexpr int feature_grid_cells = feature_grid_columns * feature_grid_rows;
@@ -27,9 +27,16 @@ namespace continual_object_learning
     constexpr float ratio_threshold = 0.82;
     constexpr std::size_t recent_keyframe_limit = 3;
     constexpr std::size_t historical_candidates = 5;
-    constexpr std::size_t keyframe_cache_limit = 300;
+    constexpr std::size_t keyframe_cache_limit = 1000;
+    constexpr double age_preference_tolerance = 0.05;
     constexpr gtsam::Key loop_keyframe_gap = 5;
     constexpr std::size_t loop_closure_candidates_per_frame = 5;
+
+    std::size_t usable_features(const VisualOdometry::Features &features)
+    {
+      return std::count_if(features.points.begin(), features.points.end(),
+                           [](const auto &point) { return point.z > 0.0F; });
+    }
 
     float depth_in_meters(const cv::Mat &depth, const cv::Point2f &pixel)
     {
@@ -50,7 +57,15 @@ namespace continual_object_learning
   {
     supplemental_orb_->setFastThreshold(supplemental_fast_threshold);
     loop_worker_ = std::thread(&VisualOdometry::search_loop_closures, this);
-    keyframe_deletion_worker_ = std::thread(&VisualOdometry::remove_keyframes, this);
+    try
+    {
+      keyframe_deletion_worker_ = std::thread(&VisualOdometry::remove_keyframes, this);
+    }
+    catch (...)
+    {
+      stop_workers();
+      throw;
+    }
   }
 
   VisualOdometry::~VisualOdometry()
@@ -65,7 +80,7 @@ namespace continual_object_learning
       stopping_ = true;
     }
     loop_ready_.notify_one();
-    eviction_ready_.notify_one();
+    deletion_ready_.notify_one();
     loop_worker_.join();
     if (keyframe_deletion_worker_.joinable())
     {
@@ -195,7 +210,7 @@ namespace continual_object_learning
   }
 
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::match(
-      const Keyframe &keyframe, const Features &current, int minimum_inliers) const
+      const Keyframe &keyframe, const Features &current, int minimum_inliers, Overlap *overlap) const
   {
     const auto &reference = *keyframe.features;
     if (reference.descriptors.rows < minimum_inliers || current.descriptors.rows < minimum_inliers)
@@ -222,6 +237,7 @@ namespace continual_object_learning
     std::vector<cv::Point2f> pixels;
     std::vector<float> depths;
     std::vector<int> current_indices;
+    std::vector<int> reference_indices;
     for (const auto &match : matches)
     {
       if (!used[match.trainIdx])
@@ -231,6 +247,10 @@ namespace continual_object_learning
         pixels.push_back(current.pixels[match.trainIdx]);
         depths.push_back(current.points[match.trainIdx].z);
         current_indices.push_back(match.trainIdx);
+        if (overlap)
+        {
+          reference_indices.push_back(match.queryIdx);
+        }
       }
     }
     if (points.size() < static_cast<std::size_t>(minimum_inliers))
@@ -264,6 +284,12 @@ namespace continual_object_learning
         accepted_points.push_back(points[index]);
         accepted_pixels.push_back(pixels[index]);
         accepted_indices.push_back(current_indices[index]);
+        // Only features with depth in both views can substitute for each other as 3D references.
+        if (overlap && measured > 0.0F)
+        {
+          overlap->reference.set(reference_indices[index]);
+          overlap->target.set(current_indices[index]);
+        }
       }
     }
 
@@ -294,41 +320,163 @@ namespace continual_object_learning
 
   bool VisualOdometry::can_add_keyframe(const Features &features) const
   {
-    const auto valid_depths = std::count_if(
-        features.points.begin(), features.points.end(), [](const auto &point)
-        { return point.z > 0.0F; });
-    return valid_depths >= revisit_inliers;
+    return usable_features(features) >= revisit_inliers;
   }
 
   void VisualOdometry::add_keyframe(gtsam::Key id, Features features)
   {
-    Keyframe keyframe{id, std::make_shared<const Features>(std::move(features))};
+    const auto usable = usable_features(features);
+    const auto history_before = id < loop_keyframe_gap ? 0 : id - loop_keyframe_gap + 1;
+    CacheEntry entry{{id, std::make_shared<const Features>(std::move(features))},
+                     KeyframeCoverage(usable), history_before};
     {
       const std::lock_guard lock(cache_mutex_);
-      keyframes_.push_back(std::move(keyframe));
-      if (keyframes_.size() <= keyframe_cache_limit)
-      {
-        return;
-      }
+      keyframes_.push_back(std::move(entry));
+      ++cache_revision_;
     }
-    eviction_ready_.notify_one();
+    deletion_ready_.notify_one();
+  }
+
+  std::deque<VisualOdometry::CacheEntry>::iterator VisualOdometry::find_keyframe(gtsam::Key id)
+  {
+    return std::lower_bound(keyframes_.begin(), keyframes_.end(), id,
+                            [](const Keyframe &frame, gtsam::Key key) { return frame.id < key; });
+  }
+
+  std::optional<VisualOdometry::PoseMatch> VisualOdometry::match_keyframes(
+      const Keyframe &reference, const Keyframe &target)
+  {
+    Overlap overlap;
+    try
+    {
+      auto result = match(reference, *target.features, revisit_inliers, &overlap);
+      if (result)
+      {
+        const std::lock_guard lock(cache_mutex_);
+        record_overlap(reference.id, target.id, overlap);
+      }
+      return result;
+    }
+    catch (const cv::Exception &)
+    {
+      // A failed comparison provides no evidence for removal or loop closure.
+      return std::nullopt;
+    }
+  }
+
+  void VisualOdometry::record_overlap(gtsam::Key reference, gtsam::Key target, const Overlap &overlap)
+  {
+    if (overlap.reference.count() < revisit_inliers)
+    {
+      return;
+    }
+    // The cache can change during matching. Discard results for removed endpoints.
+    const auto a = find_keyframe(reference);
+    const auto b = find_keyframe(target);
+    if (a == keyframes_.end() || a->id != reference || b == keyframes_.end() || b->id != target)
+    {
+      return;
+    }
+    const double previous_a = a->coverage.redundancy();
+    const double previous_b = b->coverage.redundancy();
+    a->coverage.add(target, overlap.reference);
+    b->coverage.add(reference, overlap.target);
+    if (previous_a != a->coverage.redundancy() || previous_b != b->coverage.redundancy())
+    {
+      ++cache_revision_;
+    }
+  }
+
+  VisualOdometry::CacheEntry VisualOdometry::remove_redundant_keyframe()
+  {
+    // Process bursts in insertion order. Protect the origin and the three newest processed views.
+    const auto first = keyframes_.begin() + 1;
+    const auto end = keyframes_.begin() + (keyframe_cache_limit + 1 - recent_keyframe_limit);
+    const auto best = std::max_element(first, end, [](const auto &a, const auto &b)
+                                       { return a.coverage.redundancy() < b.coverage.redundancy(); });
+    const auto maximum = best->coverage.redundancy();
+    auto victim = end;
+    do
+    {
+      --victim;
+    } while (victim->coverage.redundancy() + age_preference_tolerance < maximum);
+
+    auto removed = std::move(*victim);
+    keyframes_.erase(victim);
+    ++cache_revision_;
+    for (auto &frame : keyframes_)
+    {
+      frame.coverage.remove(removed.id);
+    }
+    return removed;
   }
 
   void VisualOdometry::remove_keyframes()
   {
+    std::size_t processed = 0;
     while (true)
     {
       std::unique_lock lock(cache_mutex_);
-      eviction_ready_.wait(lock, [this] { return stopping_ || keyframes_.size() > keyframe_cache_limit; });
       if (stopping_)
       {
         return;
       }
-      // Keep the first view available for relocalization at the start of the sequence.
-      const auto evicted = std::move(keyframes_[1]);
-      keyframes_.erase(keyframes_.begin() + 1);
-      lock.unlock(); // Release the evicted features outside the cache lock.
+
+      // Nearby views are excluded from loop searches. Compare these first so pruning
+      // never waits behind a full historical scan.
+      if (processed < keyframes_.size())
+      {
+        const Keyframe target = keyframes_[processed];
+        std::vector<Keyframe> nearby;
+        for (auto i = processed; i > 0 && target.id - keyframes_[i - 1].id < loop_keyframe_gap; --i)
+        {
+          nearby.push_back(keyframes_[i - 1]);
+        }
+        lock.unlock();
+        for (const auto &reference : nearby)
+        {
+          match_keyframes(reference, target);
+        }
+        lock.lock();
+        ++processed;
+        if (processed > keyframe_cache_limit)
+        {
+          auto removed = remove_redundant_keyframe();
+          --processed;
+          lock.unlock(); // Release the removed features and correspondence masks outside the lock.
+        }
+        continue;
+      }
+
+      // Backfill history for relocalizations and jobs superseded before the loop worker started.
+      const auto entry = std::find_if(keyframes_.rbegin(), keyframes_.rend(), [this](const CacheEntry &frame)
+                                      {
+                                        return frame.history_before &&
+                                               (!pending_loop_ || pending_loop_->keyframe_id != frame.id);
+                                      });
+      if (entry == keyframes_.rend())
+      {
+        deletion_ready_.wait(lock);
+        continue;
+      }
+      auto it = find_keyframe(entry->history_before);
+      if (it == keyframes_.begin())
+      {
+        entry->history_before = 0;
+        continue;
+      }
+      const Keyframe reference = *--it;
+      const Keyframe target = *entry;
+      entry->history_before = reference.id;
+      lock.unlock();
+      match_keyframes(reference, target);
     }
+  }
+
+  std::size_t VisualOdometry::cache_revision() const
+  {
+    const std::lock_guard lock(cache_mutex_);
+    return cache_revision_;
   }
 
   std::vector<VisualOdometry::CachedKeyframe> VisualOdometry::cached_keyframes() const
@@ -339,7 +487,7 @@ namespace continual_object_learning
     cached.reserve(keyframes_.size());
     for (std::size_t i = 0; i < keyframes_.size(); ++i)
     {
-      cached.push_back({keyframes_[i].id, i >= recent_begin});
+      cached.push_back({keyframes_[i].id, i >= recent_begin, keyframes_[i].coverage.redundancy()});
     }
     return cached;
   }
@@ -387,6 +535,7 @@ namespace continual_object_learning
       pending_loop_ = LoopJob{keyframe_id, keyframes_.back().features, visual_reference};
     }
     loop_ready_.notify_one();
+    deletion_ready_.notify_one();
   }
 
   std::vector<VisualOdometry::LoopMatch> VisualOdometry::take_loop_closures()
@@ -413,6 +562,12 @@ namespace continual_object_learning
       }
       const auto job = std::move(*pending_loop_);
       pending_loop_.reset();
+      const auto entry = find_keyframe(job.keyframe_id);
+      if (entry == keyframes_.end() || entry->id != job.keyframe_id)
+      {
+        continue;
+      }
+      entry->history_before = 0; // This search supplies all historical comparisons.
       const auto latest_reference = job.keyframe_id - loop_keyframe_gap;
       std::vector<RankedMatch> matches;
       gtsam::Key next_reference = 0;
@@ -424,31 +579,19 @@ namespace continual_object_learning
           break;
         }
         // Resume by ID because an eviction can shift indices between comparisons.
-        const auto it = std::lower_bound(keyframes_.cbegin(), keyframes_.cend(), next_reference,
-                                         [](const Keyframe &frame, gtsam::Key id) { return frame.id < id; });
-        if (it == keyframes_.cend() || it->id > latest_reference)
+        const auto it = find_keyframe(next_reference);
+        if (it == keyframes_.end() || it->id > latest_reference)
         {
           break;
         }
         next_reference = it->id + 1;
-        if (job.visual_reference == it->id)
-        {
-          continue;
-        }
-        const auto candidate = *it;
+        const Keyframe candidate = *it;
         lock.unlock();
-        try
+        auto result = match_keyframes(candidate, {job.keyframe_id, target});
+        if (result && job.visual_reference != candidate.id)
         {
-          auto result = match(candidate, *target, revisit_inliers);
-          if (result)
-          {
-            matches.push_back({{result->reference_id, job.keyframe_id, std::move(result->reference_from_camera)},
-                               result->inlier_indices.size()});
-          }
-        }
-        catch (const cv::Exception &)
-        {
-          // A failed match does not stop the rest of the search.
+          matches.push_back({{result->reference_id, job.keyframe_id, std::move(result->reference_from_camera)},
+                             result->inlier_indices.size()});
         }
         lock.lock();
         if (stopping_)

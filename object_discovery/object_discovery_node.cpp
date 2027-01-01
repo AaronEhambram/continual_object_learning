@@ -128,7 +128,11 @@ namespace continual_object_learning
     {
       keyframe_path_publisher_->publish(*path);
       publish_keyframe_loops(*path);
-      publish_visual_keyframes(*path);
+      publish_visual_keyframes(&*path);
+    }
+    else if (visual_cache_revision_ != estimator_.visual_cache_revision())
+    {
+      publish_visual_keyframes(nullptr);
     }
   }
 
@@ -170,12 +174,26 @@ namespace continual_object_learning
     keyframe_loops_publisher_->publish(markers);
   }
 
-  void ObjectDiscoveryNode::publish_visual_keyframes(const nav_msgs::msg::Path &path)
+  void ObjectDiscoveryNode::publish_visual_keyframes(const nav_msgs::msg::Path *path)
   {
     using visualization_msgs::msg::Marker;
 
+    // Overlap and removal updates can arrive after the last graph update. Retain
+    // positions only for cached views so these updates need no graph optimization.
+    visual_cache_revision_ = estimator_.visual_cache_revision();
+    const auto keyframes = estimator_.cached_visual_keyframes();
+    if (path)
+    {
+      visual_header_ = path->header;
+      visual_positions_.clear();
+      for (const auto &frame : keyframes)
+      {
+        visual_positions_.emplace(frame.id, path->poses[frame.id].pose.position);
+      }
+    }
+
     Marker historical;
-    historical.header = path.header;
+    historical.header = visual_header_;
     historical.ns = "cached_orb_keyframes";
     historical.type = Marker::SPHERE_LIST;
     historical.pose.orientation.w = 1.0;
@@ -191,10 +209,27 @@ namespace continual_object_learning
     recent.color.g = 0.95F;
     recent.color.b = 0.35F;
 
-    for (const auto &keyframe : estimator_.cached_visual_keyframes())
+    for (const auto &keyframe : keyframes)
     {
       auto &marker = keyframe.recent ? recent : historical;
-      marker.points.push_back(path.poses[keyframe.id].pose.position);
+      marker.points.push_back(visual_positions_.at(keyframe.id));
+      if (!keyframe.recent)
+      {
+        auto color = historical.color;
+        if (keyframe.redundancy >= 0.75)
+        {
+          color.r = 1.0F;
+          color.g = 0.2F;
+          color.b = 0.1F;
+        }
+        else if (keyframe.redundancy >= 0.4)
+        {
+          color.r = 1.0F;
+          color.g = 0.85F;
+          color.b = 0.1F;
+        }
+        historical.colors.push_back(color);
+      }
     }
     historical.action = historical.points.empty() ? Marker::DELETE : Marker::ADD;
     recent.action = recent.points.empty() ? Marker::DELETE : Marker::ADD;

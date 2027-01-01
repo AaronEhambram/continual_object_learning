@@ -11,22 +11,35 @@ find_package(nav_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d calib3d)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(Threads REQUIRED)
 find_package(visualization_msgs REQUIRED)
+
+add_library(visual_odometry STATIC object_discovery/ego_motion/visual_odometry.cpp)
+target_compile_features(visual_odometry PUBLIC cxx_std_17)
+target_link_libraries(visual_odometry PUBLIC gtsam ${OpenCV_LIBS} Threads::Threads)
 
 add_executable(object_discovery_node
   object_discovery/object_discovery_node.cpp
   object_discovery/ego_motion/ego_motion_estimator.cpp
   object_discovery/ego_motion/depth_odometry.cpp
-  object_discovery/ego_motion/visual_odometry.cpp
 )
 target_compile_features(object_discovery_node PRIVATE cxx_std_17)
 ament_target_dependencies(object_discovery_node
-  builtin_interfaces cv_bridge geometry_msgs message_filters nav_msgs rclcpp sensor_msgs tf2_ros
+  builtin_interfaces cv_bridge geometry_msgs message_filters nav_msgs rclcpp sensor_msgs std_msgs tf2_ros
   visualization_msgs
 )
-target_link_libraries(object_discovery_node gtsam ${OpenCV_LIBS} Threads::Threads)
+target_link_libraries(object_discovery_node visual_odometry)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(keyframe_cache_test test/keyframe_cache.cpp)
+  if(TARGET keyframe_cache_test)
+    target_include_directories(keyframe_cache_test PRIVATE object_discovery/ego_motion)
+    target_link_libraries(keyframe_cache_test visual_odometry)
+  endif()
+endif()
 
 # Standalone GTSAM and OpenCV installs do not provide ROS environment hooks.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
