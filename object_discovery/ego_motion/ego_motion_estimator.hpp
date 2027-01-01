@@ -15,13 +15,13 @@
 #include "gtsam/geometry/Pose3.h"
 #include "gtsam/inference/Key.h"
 #include "gtsam/linear/NoiseModel.h"
-#include "gtsam/nonlinear/ISAM2.h"
 #include "gtsam/nonlinear/NonlinearFactorGraph.h"
 #include "nav_msgs/msg/path.hpp"
 #include "opencv2/core.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "depth_odometry.hpp"
+#include "pose_graph.hpp"
 #include "visual_odometry.hpp"
 
 namespace continual_object_learning
@@ -30,11 +30,7 @@ namespace continual_object_learning
   class EgoMotionEstimator
   {
   public:
-    struct LoopClosure
-    {
-      gtsam::Key reference_id;
-      gtsam::Key keyframe_id;
-    };
+    using LoopClosure = PoseGraph::LoopClosure;
 
     EgoMotionEstimator();
     ~EgoMotionEstimator();
@@ -53,10 +49,10 @@ namespace continual_object_learning
     // Returns the optimized keyframe path after a graph update or reset.
     std::optional<nav_msgs::msg::Path> take_keyframe_path_update();
 
-    // Both endpoints are indices into the optimized keyframe path.
+    // Graph IDs remain stable as the published path is compacted.
+    std::size_t keyframe_path_index(gtsam::Key id) const;
     const std::vector<LoopClosure> &loop_closures() const;
 
-    // Cached visual keyframe IDs are indices into the optimized keyframe path.
     std::vector<VisualOdometry::CachedKeyframe> cached_visual_keyframes() const;
     std::size_t visual_cache_revision() const;
 
@@ -95,10 +91,7 @@ namespace continual_object_learning
       VisualOdometry visual_odometry;
       DepthOdometry depth_odometry;
       std::optional<DepthTrack> depth_track;
-      gtsam::ISAM2 graph;
-      // Graph keys are consecutive indices into this history, including evicted tracking keyframes.
-      std::vector<builtin_interfaces::msg::Time> keyframe_stamps;
-      std::vector<LoopClosure> loop_closures;
+      PoseGraph graph;
       std::size_t frames_since_insertion = 0;
     };
 
@@ -106,7 +99,7 @@ namespace continual_object_learning
     void add_keyframe(
         VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
         const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features);
-    void apply_loop_closures();
+    void update_graph();
     void advance_depth_track(const std::optional<DepthOdometry::Motion> &motion);
     std::optional<TrackingResult> track(
         VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,

@@ -163,8 +163,8 @@ namespace continual_object_learning
     links.points.reserve(2 * closures.size());
     for (const auto &closure : closures)
     {
-      links.points.push_back(path.poses[closure.reference_id].pose.position);
-      links.points.push_back(path.poses[closure.keyframe_id].pose.position);
+      links.points.push_back(path.poses[estimator_.keyframe_path_index(closure.reference_id)].pose.position);
+      links.points.push_back(path.poses[estimator_.keyframe_path_index(closure.keyframe_id)].pose.position);
     }
     endpoints.points = links.points;
 
@@ -188,7 +188,7 @@ namespace continual_object_learning
       visual_positions_.clear();
       for (const auto &frame : keyframes)
       {
-        visual_positions_.emplace(frame.id, path->poses[frame.id].pose.position);
+        visual_positions_.emplace(frame.id, path->poses[estimator_.keyframe_path_index(frame.id)].pose.position);
       }
     }
 

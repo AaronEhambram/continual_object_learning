@@ -116,11 +116,8 @@ namespace continual_object_learning
       VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
       const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features)
   {
-    const gtsam::Key id = state_->keyframe_stamps.size();
-    gtsam::Values values;
-    values.insert(id, initial);
-    state_->graph.update(factors, values);
-    state_->keyframe_stamps.push_back(stamp);
+    const gtsam::Key id = state_->graph.next_id();
+    state_->graph.insert(stamp, initial, factors);
     if (store_visual_features)
     {
       state_->visual_odometry.add_keyframe(id, std::move(features));
@@ -130,41 +127,33 @@ namespace continual_object_learning
     keyframe_path_update_stamp_ = stamp;
   }
 
-  void EgoMotionEstimator::apply_loop_closures()
+  void EgoMotionEstimator::update_graph()
   {
-    if (!state_)
+    if (!state_ || state_->graph.keyframes().empty())
     {
       return;
     }
-    const auto matches = state_->visual_odometry.take_loop_closures();
-    if (matches.empty())
+    auto &graph = state_->graph;
+    auto &visual = state_->visual_odometry;
+    // Only the estimator mutates iSAM2. Do this before taking a tracking reference
+    // or after tracking completes, never while a match is being consumed.
+    bool changed = false;
+    if (graph.keyframes().size() > visual.keyframe_count())
     {
-      return;
+      const auto anchor = state_->depth_track ? std::optional{state_->depth_track->anchor} : std::nullopt;
+      changed = graph.prune(visual.cached_keyframes(), anchor);
     }
-
-    gtsam::NonlinearFactorGraph factors;
-    const auto keyframe_count = state_->keyframe_stamps.size();
-    std::vector<LoopClosure> closures;
-    for (const auto &match : matches)
+    const auto matches = visual.take_loop_closures();
+    const bool added_loops = !matches.empty() && graph.add_loop_closures(matches, state_->loop_noise);
+    if (changed || added_loops)
     {
-      if (match.reference_id < keyframe_count && match.keyframe_id < keyframe_count)
-      {
-        factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-            match.reference_id, match.keyframe_id, match.reference_from_camera, state_->loop_noise);
-        closures.push_back({match.reference_id, match.keyframe_id});
-      }
-    }
-    if (!factors.empty())
-    {
-      state_->graph.update(factors);
-      state_->loop_closures.insert(state_->loop_closures.end(), closures.begin(), closures.end());
-      keyframe_path_update_stamp_ = state_->keyframe_stamps.back();
+      keyframe_path_update_stamp_ = graph.keyframes().back().stamp;
     }
   }
 
   std::optional<nav_msgs::msg::Path> EgoMotionEstimator::take_keyframe_path_update()
   {
-    apply_loop_closures();
+    update_graph();
     if (!keyframe_path_update_stamp_)
     {
       return std::nullopt;
@@ -173,26 +162,30 @@ namespace continual_object_learning
     nav_msgs::msg::Path path;
     path.header.frame_id = "map";
     path.header.stamp = *keyframe_path_update_stamp_;
-    if (state_ && !state_->keyframe_stamps.empty())
+    if (state_ && !state_->graph.keyframes().empty())
     {
-      const auto poses = state_->graph.calculateEstimate();
-      path.poses.reserve(state_->keyframe_stamps.size());
-      for (std::size_t i = 0; i < state_->keyframe_stamps.size(); ++i)
+      path.poses.reserve(state_->graph.keyframes().size());
+      for (const auto &frame : state_->graph.keyframes())
       {
         auto &entry = path.poses.emplace_back();
         entry.header.frame_id = path.header.frame_id;
-        entry.header.stamp = state_->keyframe_stamps[i];
-        entry.pose = to_message(poses.at<gtsam::Pose3>(i));
+        entry.header.stamp = frame.stamp;
+        entry.pose = to_message(state_->graph.pose(frame.id));
       }
     }
     keyframe_path_update_stamp_.reset();
     return path;
   }
 
+  std::size_t EgoMotionEstimator::keyframe_path_index(gtsam::Key id) const
+  {
+    return state_->graph.path_index(id);
+  }
+
   const std::vector<EgoMotionEstimator::LoopClosure> &EgoMotionEstimator::loop_closures() const
   {
     static const std::vector<LoopClosure> empty;
-    return state_ ? state_->loop_closures : empty;
+    return state_ ? state_->graph.loop_closures() : empty;
   }
 
   std::vector<VisualOdometry::CachedKeyframe> EgoMotionEstimator::cached_visual_keyframes() const
@@ -225,7 +218,7 @@ namespace continual_object_learning
       VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,
       std::optional<VisualOdometry::PoseMatch> visual, const std::optional<DepthOdometry::Motion> &motion)
   {
-    const gtsam::Key next_id = state_->keyframe_stamps.size();
+    const gtsam::Key next_id = state_->graph.next_id();
     const bool usable_visual_keyframe = state_->visual_odometry.can_add_keyframe(current);
 
     if (next_id == 0)
@@ -248,14 +241,12 @@ namespace continual_object_learning
     gtsam::Matrix6 depth_covariance;
     if (visual)
     {
-      current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(visual->reference_id)
-                         .compose(visual->reference_from_camera);
+      current_pose = state_->graph.pose(visual->reference_id).compose(visual->reference_from_camera);
     }
     if (state_->depth_track)
     {
       const auto &depth = *state_->depth_track;
-      const auto depth_pose = state_->graph.calculateEstimate<gtsam::Pose3>(depth.anchor)
-                                  .compose(depth.anchor_from_camera);
+      const auto depth_pose = state_->graph.pose(depth.anchor).compose(depth.anchor_from_camera);
       const double visual_quality = visual ? visual->quality : 0.0;
       // A chain seeded by an ORB pose partly reuses its measurement.
       const double weight = depth.quality * (1.0 - 0.75 * visual_quality) *
@@ -297,7 +288,7 @@ namespace continual_object_learning
       return std::nullopt;
     }
 
-    const auto latest_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id - 1);
+    const auto latest_pose = state_->graph.pose(next_id - 1);
     const auto relative = latest_pose.between(current_pose);
     const bool moved = relative.translation().norm() > 0.10 ||
                        gtsam::Rot3::Logmap(relative.rotation()).norm() > 0.12;
@@ -306,7 +297,9 @@ namespace continual_object_learning
     const bool insert = visual_revisit ||
                         (state_->frames_since_insertion >= 5 &&
                          (resume_visual || (moved && (usable_visual_keyframe || state_->depth_track))));
-    if (insert)
+    // Allow one pending visual removal. If the worker falls behind, continue
+    // tracking without accumulating more poses or blocking the camera callback.
+    if (insert && state_->visual_odometry.keyframe_count() <= VisualOdometry::keyframe_cache_limit)
     {
       gtsam::NonlinearFactorGraph factors;
       if (visual)
@@ -329,7 +322,7 @@ namespace continual_object_learning
         const auto reference = visual ? std::optional{visual->reference_id} : std::nullopt;
         state_->visual_odometry.queue_loop_closure(next_id, reference);
       }
-      current_pose = state_->graph.calculateEstimate<gtsam::Pose3>(next_id);
+      current_pose = state_->graph.pose(next_id);
     }
     else if (visual && (!state_->depth_track || !state_->depth_track->fully_constrained))
     {
@@ -356,7 +349,7 @@ namespace continual_object_learning
 
   bool EgoMotionEstimator::set_calibration(const sensor_msgs::msg::CameraInfo &info)
   {
-    if (state_ && !state_->keyframe_stamps.empty())
+    if (state_ && !state_->graph.keyframes().empty())
     {
       keyframe_path_update_stamp_ = info.header.stamp;
     }
@@ -409,6 +402,7 @@ namespace continual_object_learning
     {
       job.image = rgb_image;
     }
+    update_graph();
     visual = state_->visual_odometry.estimate(features);
 
     if (!depth_result.valid())
@@ -416,7 +410,6 @@ namespace continual_object_learning
       return std::nullopt;
     }
     const auto motion = depth_result.get();
-    apply_loop_closures();
     auto tracking = track(std::move(features), rgb_image.header.stamp, std::move(visual), motion);
 
     // feature image

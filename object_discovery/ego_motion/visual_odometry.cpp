@@ -27,7 +27,6 @@ namespace continual_object_learning
     constexpr float ratio_threshold = 0.82;
     constexpr std::size_t recent_keyframe_limit = 3;
     constexpr std::size_t historical_candidates = 5;
-    constexpr std::size_t keyframe_cache_limit = 1000;
     constexpr double age_preference_tolerance = 0.05;
     constexpr gtsam::Key loop_keyframe_gap = 5;
     constexpr std::size_t loop_closure_candidates_per_frame = 5;
@@ -471,6 +470,12 @@ namespace continual_object_learning
       lock.unlock();
       match_keyframes(reference, target);
     }
+  }
+
+  std::size_t VisualOdometry::keyframe_count() const
+  {
+    const std::lock_guard lock(cache_mutex_);
+    return keyframes_.size();
   }
 
   std::size_t VisualOdometry::cache_revision() const

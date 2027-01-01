@@ -21,6 +21,8 @@ namespace continual_object_learning
   class VisualOdometry
   {
   public:
+    static constexpr std::size_t keyframe_cache_limit = 300;
+
     struct Features
     {
       cv::Mat descriptors;
@@ -62,6 +64,7 @@ namespace continual_object_learning
     void add_keyframe(gtsam::Key id, Features features);
     std::vector<CachedKeyframe> cached_keyframes() const;
     std::size_t cache_revision() const;
+    std::size_t keyframe_count() const;
     void queue_loop_closure(gtsam::Key keyframe_id, std::optional<gtsam::Key> visual_reference);
     std::vector<LoopMatch> take_loop_closures();
 

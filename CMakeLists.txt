@@ -20,6 +20,10 @@ add_library(visual_odometry STATIC object_discovery/ego_motion/visual_odometry.c
 target_compile_features(visual_odometry PUBLIC cxx_std_17)
 target_link_libraries(visual_odometry PUBLIC gtsam ${OpenCV_LIBS} Threads::Threads)
 
+add_library(pose_graph STATIC object_discovery/ego_motion/pose_graph.cpp)
+ament_target_dependencies(pose_graph builtin_interfaces)
+target_link_libraries(pose_graph visual_odometry)
+
 add_executable(object_discovery_node
   object_discovery/object_discovery_node.cpp
   object_discovery/ego_motion/ego_motion_estimator.cpp
@@ -30,10 +34,15 @@ ament_target_dependencies(object_discovery_node
   builtin_interfaces cv_bridge geometry_msgs message_filters nav_msgs rclcpp sensor_msgs std_msgs tf2_ros
   visualization_msgs
 )
-target_link_libraries(object_discovery_node visual_odometry)
+target_link_libraries(object_discovery_node pose_graph)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(pose_graph_test test/pose_graph.cpp)
+  if(TARGET pose_graph_test)
+    target_include_directories(pose_graph_test PRIVATE object_discovery/ego_motion)
+    target_link_libraries(pose_graph_test pose_graph)
+  endif()
   ament_add_gtest(keyframe_cache_test test/keyframe_cache.cpp)
   if(TARGET keyframe_cache_test)
     target_include_directories(keyframe_cache_test PRIVATE object_discovery/ego_motion)

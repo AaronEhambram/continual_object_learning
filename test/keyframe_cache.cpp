@@ -10,6 +10,7 @@ namespace continual_object_learning
   namespace
   {
     using namespace std::chrono_literals;
+    constexpr int cache_limit = VisualOdometry::keyframe_cache_limit;
     const cv::Matx33d intrinsics(525, 0, 320, 0, 525, 240, 0, 0, 1);
 
     // Every prefix observes a subset of the same nonplanar scene, with valid RGB-D geometry.
@@ -92,11 +93,11 @@ namespace continual_object_learning
         EXPECT_DOUBLE_EQ(odometry.cached_keyframes()[2].redundancy, count / 100.0);
 
         // Empty views isolate this pair from other matches during a burst.
-        for (int i = 3; i <= 300; ++i)
+        for (int i = 3; i <= cache_limit; ++i)
         {
           odometry.add_keyframe(i, {});
         }
-        ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == 300; }));
+        ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == cache_limit; }));
         const auto cache = odometry.cached_keyframes();
         EXPECT_EQ(cache[1].id, count == 80 ? 2U : 1U);
         EXPECT_EQ(cache[1].redundancy, 0.0);
@@ -108,19 +109,19 @@ namespace continual_object_learning
     {
       VisualOdometry odometry({640, 480}, intrinsics, {});
       odometry.add_keyframe(0, scene(100));
-      for (int i = 1; i < 298; ++i)
+      for (int i = 1; i < cache_limit - 2; ++i)
       {
         odometry.add_keyframe(i, {});
       }
-      for (int i = 298; i <= 300; ++i)
+      for (int i = cache_limit - 2; i <= cache_limit; ++i)
       {
         odometry.add_keyframe(i, scene(100));
       }
-      ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == 300; }));
+      ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == cache_limit; }));
       const auto cache = odometry.cached_keyframes();
       EXPECT_EQ(cache.front().id, 0U);
-      EXPECT_FALSE(cache[296].recent);
-      for (int i = 297; i < 300; ++i)
+      EXPECT_FALSE(cache[cache_limit - 4].recent);
+      for (int i = cache_limit - 3; i < cache_limit; ++i)
       {
         EXPECT_TRUE(cache[i].recent);
         EXPECT_EQ(cache[i].id, i + 1U);
@@ -136,7 +137,7 @@ namespace continual_object_learning
         odometry.add_keyframe(i, scene(64, 100 + i));
       }
       const auto repeated = scene(64, 110);
-      for (int i = 10; i < 320; ++i)
+      for (int i = 10; i < cache_limit + 20; ++i)
       {
         odometry.add_keyframe(i, repeated);
         if (i % 5 == 0)
@@ -144,13 +145,13 @@ namespace continual_object_learning
           odometry.queue_loop_closure(i, i - 1);
         }
       }
-      ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == 300; }));
+      ASSERT_TRUE(wait_for([&] { return odometry.cached_keyframes().size() == cache_limit; }));
       for (gtsam::Key id = 0; id < 10; ++id)
       {
         const auto query = scene(64, 100 + id);
         // Five historical candidates per estimate, enough attempts for a full cache pass.
         std::optional<VisualOdometry::PoseMatch> result;
-        for (int attempt = 0; attempt < 60 && !result; ++attempt)
+        for (int attempt = 0; attempt < (cache_limit + 4) / 5 && !result; ++attempt)
         {
           result = odometry.estimate(query);
         }
