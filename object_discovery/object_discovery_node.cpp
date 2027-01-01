@@ -31,7 +31,8 @@ namespace continual_object_learning
         {
           update_calibration(info);
         });
-    pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>("~/camera_pose", qos);
+    pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
+      "~/camera_pose", rclcpp::QoS(5).reliable());
     keyframe_path_publisher_ = create_publisher<nav_msgs::msg::Path>(
       "~/keyframe_path", rclcpp::QoS(1).reliable().transient_local());
     keyframe_loops_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
