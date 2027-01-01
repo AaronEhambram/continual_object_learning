@@ -104,14 +104,14 @@ namespace continual_object_learning
   }
 
   std::optional<DepthOdometry::Motion> DepthOdometry::align(
-      const Pyramid &previous, const Pyramid &current, gtsam::Pose3 estimate) const
+      const Pyramid &keyframe, const Pyramid &current, gtsam::Pose3 estimate) const
   {
     gtsam::Matrix6 covariance;
     bool fully_constrained = false;
     double quality = 0.0;
     for (std::size_t level = 0; level < levels_.size(); ++level)
     {
-      const auto &target = previous[level];
+      const auto &target = keyframe[level];
       const auto &source = current[level];
       const auto &k = levels_[level].intrinsics;
       const int stride = level == 0 ? 2 : 4;
@@ -251,20 +251,27 @@ namespace continual_object_learning
     std::optional<Motion> motion;
     try
     {
-      auto current = make_pyramid(depth);
+      current_ = make_pyramid(depth);
       const double gap = elapsed(previous_stamp_, stamp);
-      if (previous_ && gap >= 0.0 && gap <= max_frame_gap)
+      if (keyframe_ && gap >= 0.0 && gap <= max_frame_gap)
       {
-        motion = align(*previous_, current, seed_);
+        motion = align(*keyframe_, *current_, seed_);
       }
-      previous_ = std::move(current);
       previous_stamp_ = stamp;
     }
     catch (const cv::Exception &)
     {
-      previous_.reset();
+      current_.reset();
     }
-    seed_ = motion && motion->fully_constrained ? motion->previous_from_camera : gtsam::Pose3();
+    // The last pose is already in the keyframe's coordinates.
+    seed_ = motion ? motion->keyframe_from_camera : gtsam::Pose3();
     return motion;
+  }
+
+  void DepthOdometry::set_keyframe()
+  {
+    keyframe_ = std::move(current_);
+    current_.reset();
+    seed_ = gtsam::Pose3();
   }
 }

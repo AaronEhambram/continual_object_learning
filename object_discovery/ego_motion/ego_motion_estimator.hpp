@@ -64,16 +64,6 @@ namespace continual_object_learning
       std::vector<int> inlier_indices;
     };
 
-    struct DepthTrack
-    {
-      gtsam::Key anchor;
-      gtsam::Pose3 anchor_from_camera;
-      gtsam::Matrix6 covariance;
-      double quality;
-      bool fully_constrained;
-      bool anchored_at_keyframe;
-    };
-
     struct TrackingResult
     {
       gtsam::Pose3 map_from_camera;
@@ -90,7 +80,6 @@ namespace continual_object_learning
       const gtsam::SharedNoiseModel loop_noise;
       VisualOdometry visual_odometry;
       DepthOdometry depth_odometry;
-      std::optional<DepthTrack> depth_track;
       PoseGraph graph;
       std::size_t frames_since_insertion = 0;
     };
@@ -100,10 +89,9 @@ namespace continual_object_learning
         VisualOdometry::Features features, const builtin_interfaces::msg::Time &stamp,
         const gtsam::Pose3 &initial, const gtsam::NonlinearFactorGraph &factors, bool store_visual_features);
     void update_graph();
-    void advance_depth_track(const std::optional<DepthOdometry::Motion> &motion);
     std::optional<TrackingResult> track(
         VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,
-        std::optional<VisualOdometry::PoseMatch> visual, const std::optional<DepthOdometry::Motion> &motion);
+        std::optional<VisualOdometry::PoseMatch> visual, std::optional<DepthOdometry::Motion> depth);
 
     std::unique_ptr<State> state_;
     std::optional<builtin_interfaces::msg::Time> keyframe_path_update_stamp_;
@@ -113,6 +101,8 @@ namespace continual_object_learning
     sensor_msgs::msg::Image::ConstSharedPtr feature_image_;
     bool stop_feature_renderer_ = false;
     std::thread feature_renderer_;
+    static constexpr double min_translation_for_keyframe_ = 0.1;
+    static constexpr double min_rotation_for_keyframe_ = 0.15;
   };
 
 } // namespace continual_object_learning

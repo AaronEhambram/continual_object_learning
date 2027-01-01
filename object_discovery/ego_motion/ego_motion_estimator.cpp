@@ -122,7 +122,7 @@ namespace continual_object_learning
     {
       state_->visual_odometry.add_keyframe(id, std::move(features));
     }
-    state_->depth_track = DepthTrack{id, gtsam::Pose3(), gtsam::Matrix6::Zero(), 1.0, true, true};
+    state_->depth_odometry.set_keyframe();
     state_->frames_since_insertion = 0;
     keyframe_path_update_stamp_ = stamp;
   }
@@ -140,8 +140,8 @@ namespace continual_object_learning
     bool changed = false;
     if (graph.keyframes().size() > visual.keyframe_count())
     {
-      const auto anchor = state_->depth_track ? std::optional{state_->depth_track->anchor} : std::nullopt;
-      changed = graph.prune(visual.cached_keyframes(), anchor);
+      // The depth reference is the latest graph keyframe, always kept by prune.
+      changed = graph.prune(visual.cached_keyframes(), std::nullopt);
     }
     const auto matches = visual.take_loop_closures();
     const bool added_loops = !matches.empty() && graph.add_loop_closures(matches, state_->loop_noise);
@@ -198,25 +198,9 @@ namespace continual_object_learning
     return state_ ? state_->visual_odometry.cache_revision() : 0;
   }
 
-  void EgoMotionEstimator::advance_depth_track(const std::optional<DepthOdometry::Motion> &motion)
-  {
-    if (!motion || !state_->depth_track)
-    {
-      state_->depth_track.reset();
-      return;
-    }
-    auto &depth = *state_->depth_track;
-    // Compose right-perturbation uncertainties in the current camera frame.
-    const auto adjoint = motion->previous_from_camera.inverse().AdjointMap();
-    depth.covariance = (adjoint * depth.covariance * adjoint.transpose() + motion->covariance).eval();
-    depth.anchor_from_camera = depth.anchor_from_camera.compose(motion->previous_from_camera);
-    depth.quality = std::min(depth.quality, motion->quality);
-    depth.fully_constrained = depth.fully_constrained && motion->fully_constrained;
-  }
-
   std::optional<EgoMotionEstimator::TrackingResult> EgoMotionEstimator::track(
       VisualOdometry::Features current, const builtin_interfaces::msg::Time &stamp,
-      std::optional<VisualOdometry::PoseMatch> visual, const std::optional<DepthOdometry::Motion> &motion)
+      std::optional<VisualOdometry::PoseMatch> visual, std::optional<DepthOdometry::Motion> depth)
   {
     const gtsam::Key next_id = state_->graph.next_id();
     const bool usable_visual_keyframe = state_->visual_odometry.can_add_keyframe(current);
@@ -235,7 +219,7 @@ namespace continual_object_learning
     }
 
     ++state_->frames_since_insertion;
-    advance_depth_track(motion);
+    const auto latest_pose = state_->graph.pose(next_id - 1);
 
     gtsam::Pose3 current_pose;
     gtsam::Matrix6 depth_covariance;
@@ -243,15 +227,12 @@ namespace continual_object_learning
     {
       current_pose = state_->graph.pose(visual->reference_id).compose(visual->reference_from_camera);
     }
-    if (state_->depth_track)
+    if (depth)
     {
-      const auto &depth = *state_->depth_track;
-      const auto depth_pose = state_->graph.pose(depth.anchor).compose(depth.anchor_from_camera);
+      const auto depth_pose = latest_pose.compose(depth->keyframe_from_camera);
       const double visual_quality = visual ? visual->quality : 0.0;
-      // A chain seeded by an ORB pose partly reuses its measurement.
-      const double weight = depth.quality * (1.0 - 0.75 * visual_quality) *
-                            (depth.anchored_at_keyframe ? 1.0 : 0.5);
-      depth_covariance = depth.covariance / weight;
+      const double weight = depth->quality * (1.0 - 0.75 * visual_quality);
+      depth_covariance = depth->covariance / weight;
       if (visual)
       {
         const auto difference = gtsam::Pose3::Logmap(current_pose.between(depth_pose));
@@ -262,19 +243,18 @@ namespace continual_object_learning
         {
           current_pose = current_pose.compose(gtsam::Pose3::Expmap(visual_covariance * innovation));
         }
-        else if (!visual->relocalized && visual_quality < 0.35 && depth.quality > 0.55 &&
-                 depth.fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
+        else if (!visual->relocalized && visual_quality < 0.35 && depth->quality > 0.55 &&
+                 depth->fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
         {
           visual.reset();
           current_pose = depth_pose;
         }
         else
         {
-          // A visually verified pose can re-anchor ICP after drift or foreground motion.
-          state_->depth_track.reset();
+          depth.reset();
         }
       }
-      else if (depth.fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
+      else if (depth->fully_constrained && depth_covariance.diagonal().maxCoeff() < 0.04)
       {
         current_pose = depth_pose;
       }
@@ -288,15 +268,14 @@ namespace continual_object_learning
       return std::nullopt;
     }
 
-    const auto latest_pose = state_->graph.pose(next_id - 1);
     const auto relative = latest_pose.between(current_pose);
-    const bool moved = relative.translation().norm() > 0.10 ||
-                       gtsam::Rot3::Logmap(relative.rotation()).norm() > 0.12;
+    const bool moved = relative.translation().norm() > min_translation_for_keyframe_ ||
+                       gtsam::Rot3::Logmap(relative.rotation()).norm() > min_rotation_for_keyframe_;
     const bool visual_revisit = visual && visual->relocalized && usable_visual_keyframe;
     const bool resume_visual = !visual && usable_visual_keyframe;
     const bool insert = visual_revisit ||
                         (state_->frames_since_insertion >= 5 &&
-                         (resume_visual || (moved && (usable_visual_keyframe || state_->depth_track))));
+                         (resume_visual || (moved && (usable_visual_keyframe || depth))));
     // Allow one pending visual removal. If the worker falls behind, continue
     // tracking without accumulating more poses or blocking the camera callback.
     if (insert && state_->visual_odometry.keyframe_count() <= VisualOdometry::keyframe_cache_limit)
@@ -307,14 +286,13 @@ namespace continual_object_learning
         factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
             visual->reference_id, next_id, visual->reference_from_camera, state_->odometry_noise);
       }
-      if (state_->depth_track)
+      if (depth)
       {
-        const auto &depth = *state_->depth_track;
         const auto noise = gtsam::noiseModel::Robust::Create(
             gtsam::noiseModel::mEstimator::Huber::Create(1.345),
             gtsam::noiseModel::Gaussian::Covariance(depth_covariance));
         factors.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-            depth.anchor, next_id, depth.anchor_from_camera, noise);
+            next_id - 1, next_id, depth->keyframe_from_camera, noise);
       }
       add_keyframe(std::move(current), stamp, current_pose, factors, usable_visual_keyframe);
       if (usable_visual_keyframe && !visual_revisit)
@@ -323,11 +301,6 @@ namespace continual_object_learning
         state_->visual_odometry.queue_loop_closure(next_id, reference);
       }
       current_pose = state_->graph.pose(next_id);
-    }
-    else if (visual && (!state_->depth_track || !state_->depth_track->fully_constrained))
-    {
-      state_->depth_track = DepthTrack{visual->reference_id, visual->reference_from_camera,
-                                       visual_odometry_covariance(), 1.0, true, false};
     }
     return TrackingResult{current_pose, visual ? std::move(visual->inlier_indices) : std::vector<int>{}};
   }
@@ -409,8 +382,7 @@ namespace continual_object_learning
     {
       return std::nullopt;
     }
-    const auto motion = depth_result.get();
-    auto tracking = track(std::move(features), rgb_image.header.stamp, std::move(visual), motion);
+    auto tracking = track(std::move(features), rgb_image.header.stamp, std::move(visual), depth_result.get());
 
     // feature image
     if (!job.image.data.empty())

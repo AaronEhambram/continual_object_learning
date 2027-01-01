@@ -15,7 +15,7 @@ namespace continual_object_learning
   public:
     struct Motion
     {
-      gtsam::Pose3 previous_from_camera;
+      gtsam::Pose3 keyframe_from_camera;
       // Covariance of a right perturbation in the current camera frame.
       gtsam::Matrix6 covariance;
       double quality;
@@ -24,8 +24,11 @@ namespace continual_object_learning
 
     DepthOdometry(cv::Size size, const cv::Matx33d &intrinsics, const cv::Mat &distortion);
 
-    // Call once per frame in order. The result relates this frame to the previous input.
+    // Call once per frame in order. The result is relative to the last committed keyframe.
     std::optional<Motion> estimate(const cv::Mat &depth, const builtin_interfaces::msg::Time &stamp);
+
+    // Promote the latest input only when the pose graph inserts a keyframe.
+    void set_keyframe();
 
   private:
     struct Level
@@ -43,10 +46,11 @@ namespace continual_object_learning
     using Pyramid = std::array<Surface, 2>;
 
     Pyramid make_pyramid(const cv::Mat &depth) const;
-    std::optional<Motion> align(const Pyramid &previous, const Pyramid &current, gtsam::Pose3 seed) const;
+    std::optional<Motion> align(const Pyramid &keyframe, const Pyramid &current, gtsam::Pose3 seed) const;
 
     std::array<Level, 2> levels_;
-    std::optional<Pyramid> previous_;
+    std::optional<Pyramid> keyframe_;
+    std::optional<Pyramid> current_;
     builtin_interfaces::msg::Time previous_stamp_;
     gtsam::Pose3 seed_;
   };
