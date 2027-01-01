@@ -26,7 +26,7 @@ namespace continual_object_learning
     constexpr int revisit_inliers = 25;
     constexpr float ratio_threshold = 0.82;
     constexpr std::size_t recent_keyframe_limit = 3;
-    constexpr int historical_candidates = 5;
+    constexpr std::size_t historical_candidates = 5;
     constexpr std::size_t keyframe_cache_limit = 300;
     constexpr gtsam::Key loop_keyframe_gap = 5;
     constexpr std::size_t loop_closure_candidates_per_frame = 5;
@@ -50,16 +50,27 @@ namespace continual_object_learning
   {
     supplemental_orb_->setFastThreshold(supplemental_fast_threshold);
     loop_worker_ = std::thread(&VisualOdometry::search_loop_closures, this);
+    keyframe_deletion_worker_ = std::thread(&VisualOdometry::remove_keyframes, this);
   }
 
   VisualOdometry::~VisualOdometry()
   {
+    stop_workers();
+  }
+
+  void VisualOdometry::stop_workers()
+  {
     {
-      const std::lock_guard lock(loop_mutex_);
-      stop_loop_worker_ = true;
+      const std::lock_guard lock(cache_mutex_);
+      stopping_ = true;
     }
     loop_ready_.notify_one();
+    eviction_ready_.notify_one();
     loop_worker_.join();
+    if (keyframe_deletion_worker_.joinable())
+    {
+      keyframe_deletion_worker_.join();
+    }
   }
 
   std::vector<cv::KeyPoint> VisualOdometry::detect_distributed_keypoints(const cv::Mat &gray)
@@ -292,17 +303,37 @@ namespace continual_object_learning
   void VisualOdometry::add_keyframe(gtsam::Key id, Features features)
   {
     Keyframe keyframe{id, std::make_shared<const Features>(std::move(features))};
-    const std::lock_guard lock(loop_mutex_);
-    keyframes_.push_back(std::move(keyframe));
-    if (keyframes_.size() > keyframe_cache_limit)
     {
+      const std::lock_guard lock(cache_mutex_);
+      keyframes_.push_back(std::move(keyframe));
+      if (keyframes_.size() <= keyframe_cache_limit)
+      {
+        return;
+      }
+    }
+    eviction_ready_.notify_one();
+  }
+
+  void VisualOdometry::remove_keyframes()
+  {
+    while (true)
+    {
+      std::unique_lock lock(cache_mutex_);
+      eviction_ready_.wait(lock, [this] { return stopping_ || keyframes_.size() > keyframe_cache_limit; });
+      if (stopping_)
+      {
+        return;
+      }
       // Keep the first view available for relocalization at the start of the sequence.
+      const auto evicted = std::move(keyframes_[1]);
       keyframes_.erase(keyframes_.begin() + 1);
+      lock.unlock(); // Release the evicted features outside the cache lock.
     }
   }
 
   std::vector<VisualOdometry::CachedKeyframe> VisualOdometry::cached_keyframes() const
   {
+    const std::lock_guard lock(cache_mutex_);
     const auto recent_begin = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
     std::vector<CachedKeyframe> cached;
     cached.reserve(keyframes_.size());
@@ -315,13 +346,21 @@ namespace continual_object_learning
 
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(const Features &features)
   {
-    const auto candidate_count = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
-    const std::size_t attempts = std::min(candidate_count, static_cast<std::size_t>(historical_candidates));
+    std::array<Keyframe, historical_candidates> candidates;
+    std::size_t attempts;
+    {
+      const std::lock_guard lock(cache_mutex_);
+      const auto candidate_count = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
+      attempts = std::min(candidate_count, historical_candidates);
+      for (std::size_t i = 0; i < attempts; ++i)
+      {
+        candidates[i] = keyframes_[revisit_cursor_++ % candidate_count];
+      }
+    }
     std::optional<PoseMatch> best;
     for (std::size_t i = 0; i < attempts; ++i)
     {
-      const auto &candidate = keyframes_[revisit_cursor_++ % candidate_count];
-      auto result = match(candidate, features, revisit_inliers);
+      auto result = match(candidates[i], features, revisit_inliers);
       if (result && (!best || result->inlier_indices.size() > best->inlier_indices.size()))
       {
         best = std::move(result);
@@ -338,7 +377,7 @@ namespace continual_object_learning
       return;
     }
     {
-      const std::lock_guard lock(loop_mutex_);
+      const std::lock_guard lock(cache_mutex_);
       if (keyframes_.empty() || keyframes_.back().id != keyframe_id ||
           keyframes_.front().id > keyframe_id - loop_keyframe_gap)
       {
@@ -352,7 +391,7 @@ namespace continual_object_learning
 
   std::vector<VisualOdometry::LoopMatch> VisualOdometry::take_loop_closures()
   {
-    const std::lock_guard lock(loop_mutex_);
+    const std::lock_guard lock(cache_mutex_);
     return std::exchange(completed_loops_, {});
   }
 
@@ -366,9 +405,9 @@ namespace continual_object_learning
 
     while (true)
     {
-      std::unique_lock lock(loop_mutex_);
-      loop_ready_.wait(lock, [this] { return stop_loop_worker_ || pending_loop_.has_value(); });
-      if (stop_loop_worker_)
+      std::unique_lock lock(cache_mutex_);
+      loop_ready_.wait(lock, [this] { return stopping_ || pending_loop_.has_value(); });
+      if (stopping_)
       {
         return;
       }
@@ -412,7 +451,7 @@ namespace continual_object_learning
           // A failed match does not stop the rest of the search.
         }
         lock.lock();
-        if (stop_loop_worker_)
+        if (stopping_)
         {
           return;
         }
@@ -435,12 +474,17 @@ namespace continual_object_learning
 
   std::optional<VisualOdometry::PoseMatch> VisualOdometry::estimate(const Features &current)
   {
-    const std::size_t recent_count = std::min(keyframes_.size(), recent_keyframe_limit);
+    std::array<Keyframe, recent_keyframe_limit> recent;
+    std::size_t recent_count;
+    {
+      const std::lock_guard lock(cache_mutex_);
+      recent_count = std::min(keyframes_.size(), recent_keyframe_limit);
+      std::copy_n(keyframes_.rbegin(), recent_count, recent.begin());
+    }
     std::optional<PoseMatch> best;
     for (std::size_t i = 0; i < recent_count; ++i)
     {
-      const auto &reference = keyframes_[keyframes_.size() - 1 - i];
-      auto result = match(reference, current, tracking_inliers);
+      auto result = match(recent[i], current, tracking_inliers);
       if (result && (!best || result->quality > best->quality))
       {
         best = std::move(result);

@@ -80,22 +80,26 @@ namespace continual_object_learning
     std::optional<PoseMatch> match(const Keyframe &reference, const Features &current, int minimum_inliers) const;
     std::optional<PoseMatch> find_revisit(const Features &features);
     void search_loop_closures();
+    void remove_keyframes();
+    void stop_workers();
 
     const cv::Size size_;
     const cv::Matx33d intrinsics_;
     const cv::Mat distortion_;
     const cv::Ptr<cv::ORB> orb_;
     const cv::Ptr<cv::ORB> supplemental_orb_;
-    // The estimator mutates the cache under loop_mutex_. The loop worker only borrows entries.
+    // Both workers share the cache lock. Copy keyframe handles before matching outside it.
+    mutable std::mutex cache_mutex_;
     std::deque<Keyframe> keyframes_;
     std::size_t revisit_cursor_ = 0;
 
-    std::mutex loop_mutex_;
     std::condition_variable loop_ready_;
+    std::condition_variable eviction_ready_;
     std::optional<LoopJob> pending_loop_;
     std::vector<LoopMatch> completed_loops_;
-    bool stop_loop_worker_ = false;
+    bool stopping_ = false;
     std::thread loop_worker_;
+    std::thread keyframe_deletion_worker_;
   };
 }
 
