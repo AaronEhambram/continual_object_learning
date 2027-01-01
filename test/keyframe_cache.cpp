@@ -46,6 +46,51 @@ namespace continual_object_learning
       return true;
     }
 
+    TEST(KeyframeIndex, RanksNoisyPartialViewsAndAppliesCutoffBeforeLimit)
+    {
+      KeyframeIndex index;
+      for (gtsam::Key id = 0; id < 60; ++id)
+      {
+        index.add(3 * id, scene(100, 100 + id).descriptors);
+      }
+      // Flip one bit per byte, reorder descriptors and mix in unrelated features.
+      auto query = scene(100, 999).descriptors;
+      auto original = scene(100, 142).descriptors;
+      cv::RNG rng(513);
+      for (int i = 0; i < 50; ++i)
+      {
+        for (int j = 0; j < query.cols; ++j)
+        {
+          query.at<uchar>(i, j) = original.at<uchar>(99 - i, j) ^ (1U << rng.uniform(0, 8));
+        }
+      }
+      index.add(300, query);
+      EXPECT_EQ(index.query(query, 1), std::vector<gtsam::Key>{300});
+      EXPECT_EQ(index.query(query, 1, 299), std::vector<gtsam::Key>{126});
+      EXPECT_EQ(index.query(300, 1, 299), std::vector<gtsam::Key>{126});
+      EXPECT_TRUE(index.query(query, 0).empty());
+    }
+
+    TEST(KeyframeIndex, DeduplicatesVotesAndRemovesAllPostings)
+    {
+      KeyframeIndex index;
+      const auto descriptors = scene(64).descriptors;
+      cv::Mat repeated;
+      cv::repeat(descriptors.row(0), 64, 1, repeated);
+      index.add(5, repeated);
+      index.add(8, descriptors);
+      index.add(7, descriptors);
+      EXPECT_EQ(index.query(descriptors, 3), (std::vector<gtsam::Key>{7, 8, 5}));
+      index.remove(7);
+      index.remove(7);
+      EXPECT_EQ(index.query(descriptors, 2), (std::vector<gtsam::Key>{8, 5}));
+      EXPECT_TRUE(index.query(7, 5, 6).empty());
+      index.add(8, {});
+      index.remove(5);
+      EXPECT_TRUE(index.query(descriptors, 10).empty());
+      EXPECT_TRUE(index.query(cv::Mat{}, 10).empty());
+    }
+
     TEST(KeyframeCoverage, CountsSharedFeaturesOnceAndRemovesOnlyLostSupport)
     {
       KeyframeCoverage view(8);
@@ -149,15 +194,37 @@ namespace continual_object_learning
       for (gtsam::Key id = 0; id < 10; ++id)
       {
         const auto query = scene(64, 100 + id);
-        // Five historical candidates per estimate, enough attempts for a full cache pass.
-        std::optional<VisualOdometry::PoseMatch> result;
-        for (int attempt = 0; attempt < (cache_limit + 4) / 5 && !result; ++attempt)
-        {
-          result = odometry.estimate(query);
-        }
+        // Even a distant view should be retrieved on the first attempt.
+        const auto result = odometry.estimate(query);
         ASSERT_TRUE(result);
         EXPECT_TRUE(result->relocalized);
         EXPECT_EQ(result->reference_id, id);
+      }
+    }
+
+    TEST(KeyframeCache, RanksHistoricalViewsBeforeVerificationAndRespectsLoopGap)
+    {
+      VisualOdometry odometry({640, 480}, intrinsics, {});
+      for (int id = 0; id < 20; ++id)
+      {
+        odometry.add_keyframe(id, scene(70 + id));
+      }
+      // These closer matches are too recent for a loop, even though their hashes are identical.
+      for (int id = 21; id <= 25; ++id)
+      {
+        odometry.add_keyframe(id, scene(100));
+      }
+      odometry.queue_loop_closure(25, 19);
+      std::vector<VisualOdometry::LoopMatch> loops;
+      ASSERT_TRUE(wait_for([&] {
+        loops = odometry.take_loop_closures();
+        return !loops.empty();
+      }));
+      ASSERT_EQ(loops.size(), 5U);
+      for (std::size_t i = 0; i < loops.size(); ++i)
+      {
+        EXPECT_EQ(loops[i].reference_id, 18 - i);
+        EXPECT_EQ(loops[i].keyframe_id, 25U);
       }
     }
 

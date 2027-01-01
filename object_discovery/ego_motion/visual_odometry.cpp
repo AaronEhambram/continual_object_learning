@@ -26,7 +26,9 @@ namespace continual_object_learning
     constexpr int revisit_inliers = 25;
     constexpr float ratio_threshold = 0.82;
     constexpr std::size_t recent_keyframe_limit = 3;
-    constexpr std::size_t historical_candidates = 5;
+    constexpr std::size_t relocalization_candidates = 5;
+    constexpr std::size_t max_history_candidates = 10;
+    constexpr std::size_t coverage_candidates = 2;
     constexpr double age_preference_tolerance = 0.05;
     constexpr gtsam::Key loop_keyframe_gap = 5;
     constexpr std::size_t loop_closure_candidates_per_frame = 5;
@@ -325,9 +327,9 @@ namespace continual_object_learning
   void VisualOdometry::add_keyframe(gtsam::Key id, Features features)
   {
     const auto usable = usable_features(features);
-    const auto history_before = id < loop_keyframe_gap ? 0 : id - loop_keyframe_gap + 1;
+    index_.add(id, features.descriptors);
     CacheEntry entry{{id, std::make_shared<const Features>(std::move(features))},
-                     KeyframeCoverage(usable), history_before};
+                     KeyframeCoverage(usable), id >= loop_keyframe_gap};
     {
       const std::lock_guard lock(cache_mutex_);
       keyframes_.push_back(std::move(entry));
@@ -421,8 +423,7 @@ namespace continual_object_learning
         return;
       }
 
-      // Nearby views are excluded from loop searches. Compare these first so pruning
-      // never waits behind a full historical scan.
+      // Prioritize nearby comparisons and pruning over historical overlap checks.
       if (processed < keyframes_.size())
       {
         const Keyframe target = keyframes_[processed];
@@ -442,15 +443,16 @@ namespace continual_object_learning
         {
           auto removed = remove_redundant_keyframe();
           --processed;
-          lock.unlock(); // Release the removed features and correspondence masks outside the lock.
+          lock.unlock();
+          index_.remove(removed.id);
         }
         continue;
       }
 
-      // Backfill history for relocalizations and jobs superseded before the loop worker started.
+      // Only backfill a short list for revisits and superseded loop jobs.
       const auto entry = std::find_if(keyframes_.rbegin(), keyframes_.rend(), [this](const CacheEntry &frame)
                                       {
-                                        return frame.history_before &&
+                                        return frame.history_pending &&
                                                (!pending_loop_ || pending_loop_->keyframe_id != frame.id);
                                       });
       if (entry == keyframes_.rend())
@@ -458,17 +460,13 @@ namespace continual_object_learning
         deletion_ready_.wait(lock);
         continue;
       }
-      auto it = find_keyframe(entry->history_before);
-      if (it == keyframes_.begin())
-      {
-        entry->history_before = 0;
-        continue;
-      }
-      const Keyframe reference = *--it;
+      entry->history_pending = false;
       const Keyframe target = *entry;
-      entry->history_before = reference.id;
       lock.unlock();
-      match_keyframes(reference, target);
+      for (const auto &reference : history_candidates(target.id, coverage_candidates))
+      {
+        match_keyframes(reference, target);
+      }
     }
   }
 
@@ -497,23 +495,65 @@ namespace continual_object_learning
     return cached;
   }
 
-  std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(const Features &features)
+  std::vector<VisualOdometry::Keyframe> VisualOdometry::lookup_candidates(const std::vector<gtsam::Key> &ids)
   {
-    std::array<Keyframe, historical_candidates> candidates;
-    std::size_t attempts;
+    // Caller holds cache_mutex_. A view may have been removed since the hash lookup.
+    std::vector<Keyframe> candidates;
+    candidates.reserve(ids.size());
+    for (const auto id : ids)
     {
-      const std::lock_guard lock(cache_mutex_);
-      const auto candidate_count = keyframes_.size() - std::min(keyframes_.size(), recent_keyframe_limit);
-      attempts = std::min(candidate_count, historical_candidates);
-      for (std::size_t i = 0; i < attempts; ++i)
+      const auto it = find_keyframe(id);
+      if (it != keyframes_.end() && it->id == id)
       {
-        candidates[i] = keyframes_[revisit_cursor_++ % candidate_count];
+        candidates.push_back(*it);
       }
     }
-    std::optional<PoseMatch> best;
-    for (std::size_t i = 0; i < attempts; ++i)
+    return candidates;
+  }
+
+  std::vector<VisualOdometry::Keyframe> VisualOdometry::history_candidates(gtsam::Key target_id, std::size_t limit)
+  {
+    const auto latest = target_id - loop_keyframe_gap;
+    const auto ids = index_.query(target_id, limit, latest);
+    const std::lock_guard lock(cache_mutex_);
+    auto candidates = lookup_candidates(ids);
+    // When the shortlist leaves room, rotate one probe beyond it to sample missed overlap.
+    const std::size_t eligible = find_keyframe(latest + 1) - keyframes_.begin();
+    if (candidates.size() < max_history_candidates && eligible > candidates.size())
     {
-      auto result = match(candidates[i], features, revisit_inliers);
+      for (std::size_t i = 0; i < eligible; ++i)
+      {
+        const auto &probe = keyframes_[exploration_cursor_++ % eligible];
+        if (std::find(ids.begin(), ids.end(), probe.id) == ids.end())
+        {
+          candidates.push_back(probe);
+          break;
+        }
+      }
+    }
+    return candidates;
+  }
+
+  std::optional<VisualOdometry::PoseMatch> VisualOdometry::find_revisit(const Features &features)
+  {
+    gtsam::Key latest;
+    {
+      const std::lock_guard lock(cache_mutex_);
+      if (keyframes_.size() <= recent_keyframe_limit || features.descriptors.rows < revisit_inliers)
+      {
+        return std::nullopt;
+      }
+      latest = keyframes_[keyframes_.size() - recent_keyframe_limit - 1].id;
+    }
+    const auto ids = index_.query(features.descriptors, relocalization_candidates, latest);
+    std::unique_lock lock(cache_mutex_);
+    const auto candidates = lookup_candidates(ids);
+    lock.unlock();
+
+    std::optional<PoseMatch> best;
+    for (const auto &candidate : candidates)
+    {
+      auto result = match(candidate, features, revisit_inliers);
       if (result && (!best || result->inlier_indices.size() > best->inlier_indices.size()))
       {
         best = std::move(result);
@@ -572,33 +612,24 @@ namespace continual_object_learning
       {
         continue;
       }
-      entry->history_before = 0; // This search supplies all historical comparisons.
-      const auto latest_reference = job.keyframe_id - loop_keyframe_gap;
+      entry->history_pending = false;
+      lock.unlock();
+      const auto candidates = history_candidates(job.keyframe_id, max_history_candidates);
       std::vector<RankedMatch> matches;
-      gtsam::Key next_reference = 0;
-      while (true)
+      for (const auto &candidate : candidates)
       {
         const auto target = job.target.lock();
         if (!target)
         {
           break;
         }
-        // Resume by ID because an eviction can shift indices between comparisons.
-        const auto it = find_keyframe(next_reference);
-        if (it == keyframes_.end() || it->id > latest_reference)
-        {
-          break;
-        }
-        next_reference = it->id + 1;
-        const Keyframe candidate = *it;
-        lock.unlock();
         auto result = match_keyframes(candidate, {job.keyframe_id, target});
         if (result && job.visual_reference != candidate.id)
         {
           matches.push_back({{result->reference_id, job.keyframe_id, std::move(result->reference_from_camera)},
                              result->inlier_indices.size()});
         }
-        lock.lock();
+        const std::lock_guard guard(cache_mutex_);
         if (stopping_)
         {
           return;
@@ -615,8 +646,10 @@ namespace continual_object_learning
                           }
                           return left.inlier_count > right.inlier_count;
                         });
+      lock.lock();
       std::transform(matches.begin(), selected_end, std::back_inserter(completed_loops_),
                      [](RankedMatch &candidate) { return std::move(candidate.match); });
+      lock.unlock();
     }
   }
 

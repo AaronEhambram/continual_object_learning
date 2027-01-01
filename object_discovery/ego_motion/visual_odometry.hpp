@@ -13,6 +13,7 @@
 #include "gtsam/geometry/Pose3.h"
 #include "gtsam/inference/Key.h"
 #include "keyframe_coverage.hpp"
+#include "keyframe_index.hpp"
 #include "opencv2/core.hpp"
 #include "opencv2/features2d.hpp"
 
@@ -21,7 +22,7 @@ namespace continual_object_learning
   class VisualOdometry
   {
   public:
-    static constexpr std::size_t keyframe_cache_limit = 300;
+    static constexpr std::size_t keyframe_cache_limit = 1000;
 
     struct Features
     {
@@ -78,8 +79,7 @@ namespace continual_object_learning
     struct CacheEntry : Keyframe
     {
       KeyframeCoverage coverage;
-      // Exclusive upper bound for historical comparisons still owed by the deletion worker.
-      gtsam::Key history_before;
+      bool history_pending;
     };
 
     struct Overlap
@@ -102,6 +102,8 @@ namespace continual_object_learning
     void record_overlap(gtsam::Key reference, gtsam::Key target, const Overlap &overlap);
     std::deque<CacheEntry>::iterator find_keyframe(gtsam::Key id);
     CacheEntry remove_redundant_keyframe();
+    std::vector<Keyframe> lookup_candidates(const std::vector<gtsam::Key> &ids);
+    std::vector<Keyframe> history_candidates(gtsam::Key target_id, std::size_t limit);
     std::optional<PoseMatch> find_revisit(const Features &features);
     void search_loop_closures();
     void remove_keyframes();
@@ -112,11 +114,13 @@ namespace continual_object_learning
     const cv::Mat distortion_;
     const cv::Ptr<cv::ORB> orb_;
     const cv::Ptr<cv::ORB> supplemental_orb_;
+    // Hashing and retrieval run without the cache lock. Resolve returned IDs under it.
+    KeyframeIndex index_;
     // Both workers share the cache lock. Copy keyframe handles before matching outside it.
     mutable std::mutex cache_mutex_;
     std::deque<CacheEntry> keyframes_;
     std::size_t cache_revision_ = 0;
-    std::size_t revisit_cursor_ = 0;
+    std::size_t exploration_cursor_ = 0;
 
     std::condition_variable loop_ready_;
     std::condition_variable deletion_ready_;

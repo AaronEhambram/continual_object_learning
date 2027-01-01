@@ -16,7 +16,10 @@ find_package(tf2_ros REQUIRED)
 find_package(Threads REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
-add_library(visual_odometry STATIC object_discovery/ego_motion/visual_odometry.cpp)
+add_library(visual_odometry STATIC
+  object_discovery/ego_motion/visual_odometry.cpp
+  object_discovery/ego_motion/keyframe_index.cpp
+)
 target_compile_features(visual_odometry PUBLIC cxx_std_17)
 target_link_libraries(visual_odometry PUBLIC gtsam ${OpenCV_LIBS} Threads::Threads)
 
